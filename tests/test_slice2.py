@@ -650,5 +650,62 @@ class Slice2Tests(unittest.TestCase):
         self.assertNotIn("swf_in_5", effective)
 
 
+
+    def test_05_order_parsed_when_inputs_has_optional_order_without_slot_name(self):
+        # Real ComfyUI UI JSON: optional `order` appears in node["inputs"] with
+        # widget metadata while required `slot_name` does NOT appear in node["inputs"].
+        ui_wf = {
+            "nodes": [
+                {
+                    "id": 1,
+                    "type": "SWF_SubworkflowInput",
+                    "inputs": [
+                        {"name": "value", "type": "INT", "link": None},
+                        {"name": "order", "type": "INT", "shape": 7, "widget": {"name": "order"}, "link": None},
+                    ],
+                    "outputs": [{"name": "value", "type": "INT", "links": []}],
+                    "widgets_values": ["batch", 40],
+                },
+                {
+                    "id": 5,
+                    "type": "SWF_SubworkflowInput",
+                    "inputs": [
+                        {"name": "value", "type": "STRING", "link": None},
+                        {"name": "order", "type": "INT", "shape": 7, "widget": {"name": "order"}, "link": None},
+                    ],
+                    "outputs": [{"name": "value", "type": "STRING", "links": []}],
+                    "widgets_values": ["prompt", 10],
+                },
+                {
+                    "id": 9,
+                    "type": "SWF_SubworkflowInput",
+                    "inputs": [
+                        {"name": "value", "type": "INT", "link": None},
+                        {"name": "slot_name", "type": "STRING", "widget": {"name": "slot_name"}, "link": None},
+                        {"name": "order", "type": "INT", "shape": 7, "widget": {"name": "order"}, "link": None},
+                    ],
+                    "outputs": [{"name": "value", "type": "INT", "links": []}],
+                    "widgets_values": ["seed", 20],
+                },
+                {
+                    "id": 12,
+                    "type": "SWF_SubworkflowInput",
+                    "inputs": [
+                        {"name": "value", "type": "INT", "link": None},
+                        {"name": "order", "type": "INT", "shape": 7, "widget": {"name": "order"}, "link": None},
+                    ],
+                    "outputs": [{"name": "value", "type": "INT", "links": []}],
+                    "widgets_values": ["0", 0],
+                },
+            ],
+            "links": [],
+        }
+        info = self.wu.get_workflow_interface(ui_wf)
+        self.assertEqual(
+            [(i["slot_name"], i["order"]) for i in info["inputs"]],
+            [("0", 0), ("prompt", 10), ("seed", 20), ("batch", 40)],
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

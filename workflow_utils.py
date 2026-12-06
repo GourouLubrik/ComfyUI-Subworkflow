@@ -466,52 +466,62 @@ def _boundary_slot_name(node: dict, fallback: str) -> str:
     return fallback
 
 
+def _parse_int_order(val) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s and s.lstrip("+-").isdigit():
+            return int(s)
+    return None
+
+
 def _boundary_slot_order(node: dict) -> int:
     named = node.get("widgets_values_named")
     if isinstance(named, dict) and "order" in named:
-        try:
-            if not isinstance(named["order"], bool):
-                return int(named["order"])
-        except (TypeError, ValueError):
-            pass
+        parsed = _parse_int_order(named["order"])
+        if parsed is not None:
+            return parsed
 
     widgets = node.get("widgets_values")
     if isinstance(widgets, dict) and "order" in widgets:
-        try:
-            if not isinstance(widgets["order"], bool):
-                return int(widgets["order"])
-        except (TypeError, ValueError):
-            pass
+        parsed = _parse_int_order(widgets["order"])
+        if parsed is not None:
+            return parsed
 
     if isinstance(widgets, list):
-        # Check saved input widget metadata first when present
-        w_idx = 0
-        for inp in node.get("inputs") or []:
-            w = inp.get("widget")
-            if not isinstance(w, dict) or not w.get("name"):
-                continue
-            wname = inp.get("name") or w.get("name")
-            if w_idx >= len(widgets):
-                break
-            if wname == "order":
-                val = widgets[w_idx]
-                if not isinstance(val, bool):
-                    try:
-                        return int(val)
-                    except (TypeError, ValueError):
-                        return 0
-                return 0
-            in_type = _widget_input_type(inp)
-            has_ctrl = _looks_like_control_after_generate(in_type, widgets, w_idx)
-            w_idx += 2 if has_ctrl else 1
+        # ComfyUI serializes optional widget inputs (`order`) in node["inputs"]
+        # while omitting required non-converted widgets (`slot_name`). Only use
+        # node["inputs"] widget positions when `slot_name` is also listed there,
+        # otherwise index 0 would mistakenly read `slot_name` instead of `order`.
+        widget_inputs = [
+            inp for inp in (node.get("inputs") or [])
+            if isinstance(inp.get("widget"), dict) and inp["widget"].get("name")
+        ]
+        widget_input_names = {
+            inp.get("name") or inp["widget"].get("name")
+            for inp in widget_inputs
+        }
+        if "slot_name" in widget_input_names and "order" in widget_input_names:
+            w_idx = 0
+            for inp in widget_inputs:
+                wname = inp.get("name") or inp["widget"].get("name")
+                if w_idx >= len(widgets):
+                    break
+                if wname == "order":
+                    parsed = _parse_int_order(widgets[w_idx])
+                    return parsed if parsed is not None else 0
+                in_type = _widget_input_type(inp)
+                has_ctrl = _looks_like_control_after_generate(in_type, widgets, w_idx)
+                w_idx += 2 if has_ctrl else 1
 
-        # Positional fallback for [slot_name, order]
+        # Standard positional layout for boundary nodes: [slot_name, order, ...]
         if len(widgets) >= 2:
-            raw_order = widgets[1]
-            if not isinstance(raw_order, bool) and isinstance(raw_order, (int, float)):
-                return int(raw_order)
-            if isinstance(raw_order, str) and raw_order.strip().lstrip("+-").isdigit():
-                return int(raw_order.strip())
+            parsed = _parse_int_order(widgets[1])
+            if parsed is not None:
+                return parsed
     return 0
 
 
