@@ -1,5 +1,14 @@
 # ComfyUI-Subworkflow ![Important](https://img.shields.io/badge/BETA-yellow)
 
+> **Fork Notice (`GourouLubrik/ComfyUI-Subworkflow`)**
+> This repository is a fork of [eniewold/ComfyUI-Subworkflow](https://github.com/eniewold/ComfyUI-Subworkflow) maintained at [GourouLubrik/ComfyUI-Subworkflow](https://github.com/GourouLubrik/ComfyUI-Subworkflow).
+> **AI Attribution:** All modifications introduced in this fork are fully vibe coded by **Google Gemini 4.0 Neon**.
+>
+> Key fork additions over upstream `v1.3.0`:
+> - Full ComfyUI V3 node API widget resolution inside inner UI workflows (`COMFY_DYNAMICCOMBO_V3`, `COMFY_AUTOGROW_V3`, widget-backed `MultiType`, `widgets_values_named`, `GET_SCHEMA()` fallback, and nested/combo `control_after_generate`) — fixing nodes such as `TextGenerate`.
+> - Proper ComfyUI list output propagation (`OUTPUT_IS_LIST` / `is_output_list=True`) across `Subworkflow` boundaries via an internal `SWF_SubworkflowOutputCollector` node.
+> - Type-first socket matching for bypassed (`mode=4`) inner nodes and early outer `STRING` runtime type validation.
+
 ComfyUI-Subworkflow adds reusable workflow boundaries to ComfyUI. It lets one workflow expose named inputs and outputs, then lets another workflow execute it through a single `Subworkflow` node.
 
 ![Example workflow used as inner workflow in Subworkflow node](./assets/readme_usage.png)
@@ -87,8 +96,10 @@ Clone this repository into your ComfyUI custom nodes directory:
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/eniewold/ComfyUI-Subworkflow.git
+git clone https://github.com/GourouLubrik/ComfyUI-Subworkflow.git comfyui-subworkflow
 ```
+
+> If you previously installed the upstream package via ComfyUI Manager, uninstall or remove the existing `ComfyUI/custom_nodes/comfyui-subworkflow` (or `ComfyUI-Subworkflow`) folder first so there are no duplicate node registrations.
 
 Restart ComfyUI after installation or after Python changes. Browser-side updates also require a hard refresh. 
 Note that there are no library dependencies outside of the standard Python environment bundled with ComfyUI.
@@ -141,7 +152,8 @@ Some notes and observations about the behavior and development of this extension
 - If the input of a corresponding `Subworkflow Input` on the `Subworkflow` node is not linked, the inner workflow will use the linked node of the `Subworkflow Input` node. This allows for optional inputs on the inner workflow.
 - The `Subworkflow` node loads the values from the selected inner workflow as is; including seed numbers. When `at execution` is set to `keep loaded`, the seed value will be updated by the inner workflow if it has a randomize-after-processing node linked to the `Subworkflow Input`. This allows for workflows that need to update their own input values, such as a seed that should randomize on every execution but also be exposed for linking to other nodes.
 - The `Subworkflow` node will keep the loaded file untouched, it will never save any changes to the inner workflow back to the file. 
-- A large portion of the source code has been created using AI assistance. Without this, the project would not have been possible for me at this time. I have done my best to review and test the generated code, but there may be edge cases or bugs that I have missed. Please report any issues you encounter.
+- A large portion of the upstream source code was created using AI assistance.
+- All fork modifications in `GourouLubrik/ComfyUI-Subworkflow` (ComfyUI V3 inner-node widget support, ComfyUI list output propagation, bypass type matching, and outer `STRING` validation) are **fully vibe coded by Google Gemini 4.0 Neon**.
 
 ### Subworkflow vs Subgraph
 
@@ -168,7 +180,10 @@ ComfyUI workflow JSON appears in a few different shapes depending on how it was 
 - UI links in object form with `id`, `origin_id`, `origin_slot`, `target_id`, and `target_slot`.
 - UI `widgets_values` stored as ordered lists.
 - UI `widgets_values` stored as dictionaries keyed by widget/input name.
-- Widget-backed `COMBO`, `INT`, `FLOAT`, `STRING`, and `BOOLEAN` inputs, including legacy list-based combo definitions and control-after-generate companion widgets.
+- Widget-backed `COMBO`, `INT`, `FLOAT`, `STRING`, and `BOOLEAN` inputs, including legacy list-based combo definitions and control-after-generate companion widgets (numeric and `COMBO`).
+- ComfyUI V3 node inputs inside inner UI workflows, including `COMFY_DYNAMICCOMBO_V3` with recursive dotted sub-inputs (e.g., `TextGenerate` `sampling_mode.*`), `COMFY_AUTOGROW_V3`, widget-backed `MultiType` inputs, socketless V3 widgets, `widgets_values_named` maps, and `GET_SCHEMA()` fallback.
+- ComfyUI list outputs (`is_output_list=True` / `OUTPUT_IS_LIST`) across `Subworkflow Output` and `Subworkflow Modifier` boundaries, including empty lists, scalar outputs, and multi-item lists without cross-slot flattening.
+- Bypassed (`mode=4`) inner nodes rewired with type-first socket matching before index fallback.
 - Boundary nodes used as passthroughs when other nodes connect to `Subworkflow Input` or `Subworkflow Output` outputs.
 
 `Subworkflow Input` and `Subworkflow Output` boundary names are read from their `slot_name` widget. For UI workflows this can come from either list-style or dictionary-style `widgets_values`; for API workflows it is read from the node's `inputs.slot_name`.
@@ -183,6 +198,7 @@ ComfyUI workflow JSON appears in a few different shapes depending on how it was 
 
 ### Version History
 
+- v1.3.0+fork.1 (GourouLubrik fork, fully vibe coded by Google Gemini 4.0 Neon) - Added full ComfyUI V3 API widget resolution for inner UI workflows (`COMFY_DYNAMICCOMBO_V3` / `TextGenerate`, `COMFY_AUTOGROW_V3`, widget-backed `MultiType`, `widgets_values_named`, `GET_SCHEMA()`, and nested/combo `control_after_generate`); added ComfyUI list output support via internal `SWF_SubworkflowOutputCollector` and `_UnboundedTrueSeq` (`_OUTPUT_IS_LIST`); fixed bypassed (`mode=4`) node rewiring to match socket types first; added early outer `STRING` runtime type validation.
 - v1.3.0 - `Subworkflow Modifier Source` now selects a loaded file- or URL-backed `Subworkflow` through a native dropdown, shares its parsed workflow data per execution, and prunes unrelated sampler/output branches to prevent duplicate renders. The URL-specific source remains as deprecated compatibility support.
 - v1.2.3 - (re)loading an inner workflow with links updates no longer disconnects all input links; they are now preserved when possible.
 - v1.2.2 - Fixed a bug where inner node validation exception were raised due to removal of initial static output slots. 

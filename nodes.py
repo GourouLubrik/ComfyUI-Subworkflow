@@ -120,3 +120,36 @@ class SubworkflowModifier(io.ComfyNode):
                 "It is only allowed to be unlinked when used inside a Subworkflow node."
             )
         return io.NodeOutput(value)
+
+
+class SubworkflowOutputCollector(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="SWF_SubworkflowOutputCollector",
+            display_name="Subworkflow Output Collector",
+            category="Subworkflow",
+            description=(
+                "Internal helper node that packages an inner output slot's "
+                "resolved ComfyUI list so subgraph expansion preserves "
+                "list outputs across slots."
+            ),
+            inputs=[
+                io.AnyType.Input("value", optional=True),
+            ],
+            outputs=[
+                io.AnyType.Output(display_name="value", is_output_list=False),
+            ],
+            is_input_list=True,
+            is_dev_only=True,
+        )
+
+    @classmethod
+    def validate_inputs(cls, **kwargs):
+        return True
+
+    @classmethod
+    def execute(cls, value=None):
+        if value is None:
+            return io.NodeOutput([])
+        return io.NodeOutput(list(value))

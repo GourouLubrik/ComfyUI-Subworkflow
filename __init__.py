@@ -7,7 +7,12 @@ log.info("[Subworkflow] module load started")
 
 from comfy_api.latest import ComfyExtension, io
 
-from .nodes import SubworkflowInput, SubworkflowOutput, SubworkflowModifier
+from .nodes import (
+    SubworkflowInput,
+    SubworkflowOutput,
+    SubworkflowModifier,
+    SubworkflowOutputCollector,
+)
 from .workflow_node import (
     Subworkflow,
     SubworkflowFromURL,
@@ -32,6 +37,7 @@ class SubworkflowExtension(ComfyExtension):
             SubworkflowInput,
             SubworkflowOutput,
             SubworkflowModifier,
+            SubworkflowOutputCollector,
         ]
         log.debug("[Subworkflow] registering V3 nodes: %s",
                   [n.__name__ for n in nodes])

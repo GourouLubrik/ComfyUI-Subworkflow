@@ -23,9 +23,26 @@ _UUID_RE = re.compile(
 SWF_SUBWORKFLOW_INPUT = "SWF_SubworkflowInput"
 SWF_SUBWORKFLOW_OUTPUT = "SWF_SubworkflowOutput"
 SWF_SUBWORKFLOW_MODIFIER = "SWF_SubworkflowModifier"
+SWF_SUBWORKFLOW_OUTPUT_COLLECTOR = "SWF_SubworkflowOutputCollector"
 PLACEHOLDER = ""
 MAX_URL_WORKFLOW_BYTES = 50 * 1024 * 1024
 URL_WORKFLOW_TIMEOUT = 20
+
+_SCALAR_WIDGET_TYPES = {"COMBO", "INT", "FLOAT", "STRING", "BOOLEAN"}
+_V3_DYNAMIC_COMBO_TYPE = "COMFY_DYNAMICCOMBO_V3"
+_V3_AUTOGROW_TYPE = "COMFY_AUTOGROW_V3"
+_V3_WIDGET_TYPES = _SCALAR_WIDGET_TYPES | {_V3_DYNAMIC_COMBO_TYPE}
+_CONTROL_AFTER_GENERATE_VALUES = {"fixed", "increment", "decrement", "randomize"}
+_WIDGET_OPT_KEYS = {
+    "default",
+    "options",
+    "multiline",
+    "min",
+    "max",
+    "step",
+    "control_after_generate",
+    "dynamicPrompts",
+}
 
 
 def _workflows_dir() -> str:
@@ -430,7 +447,7 @@ def _parse_link(lnk) -> tuple[str, str, int, str, int]:
     """
     Normalise a link entry to (link_id, src_node_id, src_slot, dst_node_id, dst_slot).
     Handles both the classic array format [id, src, src_slot, dst, dst_slot, type]
-    and the newer object format {"id":…, "origin_id":…, "origin_slot":…, …}.
+    and the newer object format {"id":..., "origin_id":..., "origin_slot":..., ...}.
     """
     if isinstance(lnk, dict):
         return (
@@ -576,13 +593,20 @@ def _build_bypass_sources(nodes_list: list[dict], link_map: dict) -> dict[str, d
             output_type = out.get("type")
             selected = None
 
-            for input_index, _, src in linked_inputs:
-                if input_index == output_index:
+            for input_index, input_type, src in linked_inputs:
+                if input_index == output_index and (
+                    input_type == output_type or input_type == "*" or output_type == "*"
+                ):
                     selected = src
                     break
             if selected is None:
                 for _, input_type, src in linked_inputs:
-                    if input_type == output_type:
+                    if input_type == output_type or input_type == "*" or output_type == "*":
+                        selected = src
+                        break
+            if selected is None:
+                for input_index, _, src in linked_inputs:
+                    if input_index == output_index:
                         selected = src
                         break
             if selected is None and linked_inputs:
@@ -601,44 +625,308 @@ def _build_bypass_sources(nodes_list: list[dict], link_map: dict) -> dict[str, d
     return bypass_sources
 
 
-def _iter_widget_specs(class_type: str, linked_names: set):
+def _unpack_type_def(type_def) -> tuple[object, dict] | None:
+    if not isinstance(type_def, (list, tuple)) or not type_def:
+        return None
+    input_type = type_def[0]
+    opts = type_def[1] if len(type_def) > 1 and isinstance(type_def[1], dict) else {}
+    return input_type, opts
+
+
+def _has_control_after_generate(opts: dict) -> bool:
+    val = opts.get("control_after_generate")
+    if val is None or val is False:
+        return False
+    if isinstance(val, str):
+        return val.strip().lower() not in {"", "false", "none", "off", "disable", "disabled"}
+    return bool(val)
+
+
+def _is_control_after_generate_value(widgets_values: list, index: int) -> bool:
+    if index < 0 or index >= len(widgets_values):
+        return False
+    val = widgets_values[index]
+    return isinstance(val, str) and val.lower() in _CONTROL_AFTER_GENERATE_VALUES
+
+
+def _resolve_widget_input_type(input_type, opts: dict):
+    """
+    Return the normalized widget type if a schema input definition produces a
+    UI widget, or None if it is socket-only.
+    """
+    if opts.get("forceInput"):
+        return None
+    if isinstance(input_type, list):
+        return input_type
+    if input_type in _V3_WIDGET_TYPES:
+        return input_type
+    # V3 MultiType inputs with a widget override appear as comma-separated types
+    # (e.g. "STRING,IMAGE") accompanied by the override's widget options.
+    if isinstance(input_type, str) and "," in input_type:
+        if _WIDGET_OPT_KEYS & set(opts.keys()):
+            for part in (p.strip() for p in input_type.split(",")):
+                if part in _V3_WIDGET_TYPES:
+                    return part
+    return None
+
+
+def _dynamic_combo_option_key(option):
+    if isinstance(option, dict):
+        if "key" in option:
+            return option["key"]
+        if "value" in option:
+            return option["value"]
+        return None
+    if hasattr(option, "key"):
+        return option.key
+    if hasattr(option, "value"):
+        return option.value
+    return None
+
+
+def _dynamic_combo_option_inputs(option) -> dict:
+    raw = option.get("inputs") if isinstance(option, dict) else getattr(option, "inputs", None)
+    if isinstance(raw, dict):
+        if "required" in raw or "optional" in raw:
+            return raw
+        return {"required": raw}
+    if isinstance(raw, list):
+        required = {}
+        optional = {}
+        for item in raw:
+            if hasattr(item, "id") and hasattr(item, "as_dict"):
+                as_dict = item.as_dict()
+                target = optional if getattr(item, "optional", False) else required
+                io_type = getattr(item, "io_type", None) or as_dict.get("type")
+                target[item.id] = (io_type, as_dict)
+        return {"required": required, "optional": optional}
+    return {}
+
+
+def _select_dynamic_combo_option(options: list, selected_value, default_value=None):
+    if not isinstance(options, list) or not options:
+        return None
+    candidates = [selected_value] if selected_value is not None else []
+    if default_value is not None and default_value not in candidates:
+        candidates.append(default_value)
+
+    for target in candidates:
+        for opt in options:
+            if _dynamic_combo_option_key(opt) == target:
+                return opt
+        target_str = str(target)
+        for opt in options:
+            key = _dynamic_combo_option_key(opt)
+            if key is not None and str(key) == target_str:
+                return opt
+        target_lower = target_str.lower()
+        for opt in options:
+            key = _dynamic_combo_option_key(opt)
+            if key is not None and str(key).lower() == target_lower:
+                return opt
+
+    return options[0] if selected_value is None else None
+
+
+def _autogrow_template_type_def(opts: dict):
+    template = opts.get("template")
+    if not isinstance(template, dict):
+        return None
+    raw_input = template.get("input")
+    if isinstance(raw_input, (list, tuple)):
+        return _unpack_type_def(raw_input)
+    if isinstance(raw_input, dict):
+        for value in raw_input.values():
+            unpacked = _unpack_type_def(value)
+            if unpacked is not None:
+                return unpacked
+    return None
+
+
+def _autogrow_slot_names(
+    full_name: str,
+    opts: dict,
+    widgets_values=None,
+    node_inputs: list | None = None,
+) -> list[str]:
+    prefix = f"{full_name}."
+    names: list[str] = []
+
+    if node_inputs:
+        for inp in node_inputs:
+            inp_name = inp.get("name") or (inp.get("widget") or {}).get("name")
+            if isinstance(inp_name, str) and inp_name.startswith(prefix):
+                if isinstance(inp.get("widget"), dict) and inp["widget"].get("name"):
+                    if inp_name not in names:
+                        names.append(inp_name)
+        if names:
+            return names
+
+    if isinstance(widgets_values, dict):
+        for key in widgets_values:
+            if isinstance(key, str) and key.startswith(prefix) and key not in names:
+                names.append(key)
+        if names:
+            return names
+
+    template = opts.get("template")
+    if isinstance(template, dict):
+        tmpl_names = template.get("names")
+        if isinstance(tmpl_names, list) and tmpl_names:
+            min_count = int(template.get("min", len(tmpl_names)))
+            return [f"{prefix}{n}" for n in tmpl_names[:min_count]]
+        tmpl_prefix = template.get("prefix")
+        if isinstance(tmpl_prefix, str):
+            min_count = int(template.get("min", 1))
+            return [f"{prefix}{tmpl_prefix}{i}" for i in range(min_count)]
+    return []
+
+
+def _collect_widget_specs_from_input_types(
+    input_types: dict,
+    linked_names: set,
+    widgets_values=None,
+    node_inputs: list | None = None,
+    prefix: str = "",
+    state: dict | None = None,
+) -> list[dict]:
+    if state is None:
+        state = {"index": 0}
+    specs: list[dict] = []
+
+    for category in ("required", "optional"):
+        cat_inputs = input_types.get(category)
+        if not isinstance(cat_inputs, dict):
+            continue
+        for raw_name, type_def in cat_inputs.items():
+            unpacked = _unpack_type_def(type_def)
+            if unpacked is None:
+                continue
+            input_type, opts = unpacked
+            full_name = f"{prefix}.{raw_name}" if prefix else raw_name
+
+            if input_type == _V3_AUTOGROW_TYPE:
+                tmpl_unpacked = _autogrow_template_type_def(opts)
+                if tmpl_unpacked is None:
+                    continue
+                tmpl_type, tmpl_opts = tmpl_unpacked
+                resolved_tmpl = _resolve_widget_input_type(tmpl_type, tmpl_opts)
+                if resolved_tmpl is None:
+                    continue
+                for slot_name in _autogrow_slot_names(full_name, opts, widgets_values, node_inputs):
+                    idx = state["index"]
+                    has_ctrl = _has_control_after_generate(tmpl_opts)
+                    if isinstance(widgets_values, list) and has_ctrl:
+                        if idx + 1 < len(widgets_values) and not _is_control_after_generate_value(
+                            widgets_values, idx + 1
+                        ):
+                            has_ctrl = False
+                    control_index = idx + 1 if has_ctrl else None
+                    specs.append({
+                        "name": slot_name,
+                        "input_type": resolved_tmpl,
+                        "opts": tmpl_opts,
+                        "index": idx,
+                        "skip": slot_name in linked_names,
+                        "control_index": control_index,
+                    })
+                    state["index"] += 2 if control_index is not None else 1
+                continue
+
+            resolved_type = _resolve_widget_input_type(input_type, opts)
+            if resolved_type is None:
+                continue
+
+            idx = state["index"]
+            has_ctrl = _has_control_after_generate(opts)
+            if isinstance(widgets_values, list) and has_ctrl:
+                if idx + 1 < len(widgets_values) and not _is_control_after_generate_value(
+                    widgets_values, idx + 1
+                ):
+                    has_ctrl = False
+            control_index = idx + 1 if has_ctrl else None
+
+            specs.append({
+                "name": full_name,
+                "input_type": resolved_type,
+                "opts": opts,
+                "index": idx,
+                "skip": full_name in linked_names,
+                "control_index": control_index,
+            })
+            state["index"] += 2 if control_index is not None else 1
+
+            if resolved_type == _V3_DYNAMIC_COMBO_TYPE:
+                selected_value = None
+                if isinstance(widgets_values, dict):
+                    selected_value = widgets_values.get(full_name)
+                elif isinstance(widgets_values, list) and idx < len(widgets_values):
+                    selected_value = widgets_values[idx]
+
+                selected_opt = _select_dynamic_combo_option(
+                    opts.get("options") or [],
+                    selected_value,
+                    default_value=opts.get("default"),
+                )
+                if selected_opt is not None:
+                    opt_inputs = _dynamic_combo_option_inputs(selected_opt)
+                    if opt_inputs:
+                        specs.extend(
+                            _collect_widget_specs_from_input_types(
+                                opt_inputs,
+                                linked_names,
+                                widgets_values=widgets_values,
+                                node_inputs=node_inputs,
+                                prefix=full_name,
+                                state=state,
+                            )
+                        )
+
+    return specs
+
+
+def _get_node_input_types(cls) -> dict | None:
+    try:
+        input_types = cls.INPUT_TYPES()
+        if isinstance(input_types, dict):
+            return input_types
+    except Exception:
+        pass
+
+    get_schema = getattr(cls, "GET_SCHEMA", None)
+    if callable(get_schema):
+        try:
+            schema = get_schema()
+            get_v1 = getattr(schema, "get_v1_info", None)
+            if callable(get_v1):
+                v1_info = get_v1(cls)
+                if isinstance(v1_info, dict) and isinstance(v1_info.get("input"), dict):
+                    return v1_info["input"]
+        except Exception:
+            pass
+    return None
+
+
+def _iter_widget_specs(
+    class_type: str,
+    linked_names: set,
+    widgets_values=None,
+    node_inputs: list | None = None,
+):
     import nodes as _comfy_nodes
     cls = _comfy_nodes.NODE_CLASS_MAPPINGS.get(class_type)
     if cls is None:
         return
-    try:
-        input_types = cls.INPUT_TYPES()
-    except Exception:
+    input_types = _get_node_input_types(cls)
+    if not input_types:
         return
 
-    widget_index = 0
-    for category in ("required", "optional"):
-        for name, type_def in input_types.get(category, {}).items():
-            if not isinstance(type_def, (list, tuple)):
-                continue
-            input_type = type_def[0]
-            opts = type_def[1] if len(type_def) > 1 and isinstance(type_def[1], dict) else {}
-            if opts.get("forceInput"):
-                continue
-            if not (
-                isinstance(input_type, list)
-                or input_type in ("COMBO", "INT", "FLOAT", "STRING", "BOOLEAN")
-            ):
-                continue
-
-            skip = name in linked_names
-            control_index = None
-            if opts.get("control_after_generate"):
-                control_index = widget_index + 1
-            yield {
-                "name": name,
-                "input_type": input_type,
-                "opts": opts,
-                "index": widget_index,
-                "skip": skip,
-                "control_index": control_index,
-            }
-            widget_index += 2 if control_index is not None else 1
+    yield from _collect_widget_specs_from_input_types(
+        input_types,
+        linked_names,
+        widgets_values=widgets_values,
+        node_inputs=node_inputs,
+    )
 
 
 def _widget_input_type(input_def: dict) -> str | None:
@@ -646,34 +934,97 @@ def _widget_input_type(input_def: dict) -> str | None:
     if not isinstance(widget, dict) or not widget.get("name"):
         return None
     input_type = input_def.get("type")
-    if input_type in ("COMBO", "INT", "FLOAT", "STRING", "BOOLEAN"):
+    if isinstance(input_type, list):
+        return "COMBO"
+    if isinstance(input_type, str) and input_type:
         return input_type
     return None
 
 
-def _looks_like_control_after_generate(input_type: str, widgets_values: list, value_index: int) -> bool:
-    if input_type not in ("INT", "FLOAT"):
+def _looks_like_control_after_generate(input_type, widgets_values: list, value_index: int) -> bool:
+    if not (isinstance(input_type, list) or input_type in ("INT", "FLOAT", "COMBO")):
         return False
-    control_index = value_index + 1
-    if control_index >= len(widgets_values):
-        return False
-    return str(widgets_values[control_index]).lower() in {
-        "fixed",
-        "increment",
-        "decrement",
-        "randomize",
-    }
+    return _is_control_after_generate_value(widgets_values, value_index + 1)
 
 
-def _get_widget_values_from_saved_inputs(
+def _schema_total_widget_slots(specs: list[dict]) -> int:
+    if not specs:
+        return 0
+    last = specs[-1]
+    return (last["control_index"] if last["control_index"] is not None else last["index"]) + 1
+
+
+def _value_matches_widget_type(value, input_type, opts: dict) -> bool:
+    if value is None:
+        return True
+    if input_type == "BOOLEAN":
+        return isinstance(value, bool)
+    if input_type == "INT":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if input_type == "FLOAT":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if input_type == "STRING":
+        return isinstance(value, str)
+    if input_type == _V3_DYNAMIC_COMBO_TYPE:
+        options = opts.get("options")
+        if isinstance(options, list) and options:
+            return _select_dynamic_combo_option(options, value) is not None
+        return isinstance(value, (str, int, float, bool))
+    if isinstance(input_type, list) or input_type == "COMBO":
+        options = input_type if isinstance(input_type, list) else opts.get("options")
+        if isinstance(options, list) and options:
+            if value in options:
+                return True
+            str_val = str(value)
+            return any(str(opt) == str_val for opt in options)
+        return isinstance(value, (str, int, float, bool))
+    return True
+
+
+def _count_spec_mismatches(specs: list[dict], widgets_values: list) -> int:
+    mismatches = 0
+    for spec in specs:
+        idx = spec["index"]
+        if idx >= len(widgets_values):
+            mismatches += 1
+            continue
+        if not _value_matches_widget_type(widgets_values[idx], spec["input_type"], spec["opts"]):
+            mismatches += 1
+        ctrl_idx = spec["control_index"]
+        if ctrl_idx is not None and not _is_control_after_generate_value(widgets_values, ctrl_idx):
+            mismatches += 1
+    return mismatches
+
+
+def _resolve_positional_widget_specs(
     class_type: str,
     linked_names: set,
-    node_inputs: list,
     widgets_values: list,
-) -> dict | None:
-    result = {}
+    node_inputs: list | None = None,
+) -> list[dict]:
+    """
+    Align positional widgets_values with widget names and control-after-generate
+    indices, supporting both classic V1 inputs and V3 dynamic inputs
+    (COMFY_DYNAMICCOMBO_V3, COMFY_AUTOGROW_V3, widget-backed MultiType, and
+    socketless V3 widgets).
+    """
+    class_specs = list(
+        _iter_widget_specs(
+            class_type,
+            linked_names,
+            widgets_values=widgets_values,
+            node_inputs=node_inputs,
+        )
+        or []
+    )
+    if not node_inputs:
+        return class_specs
+
+    schema_by_name = {spec["name"]: spec for spec in class_specs}
+    dynamic_choices: dict[str, object] = {}
+    saved_specs: list[dict] = []
+    consumed_widget_names: list[str] = []
     widget_index = 0
-    consumed_widget_names = []
 
     for inp in node_inputs:
         widget_name = (inp.get("widget") or {}).get("name")
@@ -683,35 +1034,105 @@ def _get_widget_values_from_saved_inputs(
         if widget_index >= len(widgets_values):
             break
 
-        value = widgets_values[widget_index]
-        has_control = _looks_like_control_after_generate(input_type, widgets_values, widget_index)
-        consumed_widget_names.append(widget_name)
+        input_name = inp.get("name") or widget_name
+        spec = schema_by_name.get(input_name) or schema_by_name.get(widget_name)
 
-        if widget_name not in linked_names:
-            result[widget_name] = value
+        if input_type == _V3_DYNAMIC_COMBO_TYPE:
+            dynamic_choices[input_name] = widgets_values[widget_index]
+            refreshed = list(
+                _iter_widget_specs(
+                    class_type,
+                    linked_names,
+                    widgets_values=dynamic_choices,
+                    node_inputs=node_inputs,
+                )
+                or []
+            )
+            if refreshed:
+                schema_by_name = {item["name"]: item for item in refreshed}
+                spec = schema_by_name.get(input_name) or schema_by_name.get(widget_name)
 
+        if spec is not None:
+            has_control = _has_control_after_generate(spec["opts"]) and _is_control_after_generate_value(
+                widgets_values, widget_index + 1
+            )
+        else:
+            has_control = _looks_like_control_after_generate(input_type, widgets_values, widget_index)
+
+        consumed_widget_names.append(input_name)
+        saved_specs.append({
+            "name": input_name,
+            "input_type": spec["input_type"] if spec is not None else input_type,
+            "opts": spec["opts"] if spec is not None else {},
+            "index": widget_index,
+            "skip": input_name in linked_names or widget_name in linked_names,
+            "control_index": widget_index + 1 if has_control else None,
+        })
         widget_index += 2 if has_control else 1
 
     if widget_index == 0:
-        return None
+        return class_specs
+
+    class_exact = bool(class_specs) and _schema_total_widget_slots(class_specs) == len(widgets_values)
+
+    if widget_index == len(widgets_values):
+        if class_exact:
+            saved_mismatches = _count_spec_mismatches(saved_specs, widgets_values)
+            class_mismatches = _count_spec_mismatches(class_specs, widgets_values)
+            if class_mismatches < saved_mismatches:
+                log.debug(
+                    "[Subworkflow] node type %s saved input order mismatches widgets_values "
+                    "(%d vs %d type mismatch(es)); using V3 class schema widget order",
+                    class_type,
+                    saved_mismatches,
+                    class_mismatches,
+                )
+                return class_specs
+        return saved_specs
 
     if widget_index < len(widgets_values):
-        class_specs = list(_iter_widget_specs(class_type, linked_names) or [])
+        # If saved inputs omit a socketless or dynamic V3 widget in the middle
+        # of the node, prefer the full class schema expansion when its slot
+        # count matches widgets_values exactly.
+        if class_exact:
+            class_order = {spec["name"]: i for i, spec in enumerate(class_specs)}
+            consumed_positions = [class_order[n] for n in consumed_widget_names if n in class_order]
+            missing_before_end = bool(consumed_positions) and any(
+                spec["name"] not in consumed_widget_names
+                for spec in class_specs[:max(consumed_positions)]
+            )
+            if missing_before_end or _count_spec_mismatches(class_specs, widgets_values) == 0:
+                log.debug(
+                    "[Subworkflow] node type %s has dynamic/socketless widget(s) omitted or "
+                    "reordered in saved inputs; using V3 class schema widget order",
+                    class_type,
+                )
+                return class_specs
+
         remaining_specs = [
             spec for spec in class_specs
             if spec["name"] not in consumed_widget_names
         ]
         applied = []
-        for offset, spec in enumerate(remaining_specs):
-            index = widget_index + offset
-            if index >= len(widgets_values):
+        cursor = widget_index
+        for spec in remaining_specs:
+            if cursor >= len(widgets_values):
                 break
-            name = spec["name"]
-            applied.append(name)
-            if not spec["skip"]:
-                result[name] = widgets_values[index]
+            has_control = _has_control_after_generate(spec["opts"]) and _is_control_after_generate_value(
+                widgets_values, cursor + 1
+            )
+            applied.append(spec["name"])
+            saved_specs.append({
+                "name": spec["name"],
+                "input_type": spec["input_type"],
+                "opts": spec["opts"],
+                "index": cursor,
+                "skip": spec["skip"],
+                "control_index": cursor + 1 if has_control else None,
+            })
+            cursor += 2 if has_control else 1
 
-        if widget_index + len(applied) >= len(widgets_values):
+        if cursor >= len(widgets_values):
             log.debug(
                 "[Subworkflow] node type %s saved input widget metadata is incomplete "
                 "(mapped prefix %d/%d widget value(s), names=%s); appended missing "
@@ -722,7 +1143,7 @@ def _get_widget_values_from_saved_inputs(
                 consumed_widget_names,
                 applied,
             )
-            return result
+            return saved_specs
 
         log.debug(
             "[Subworkflow] node type %s saved input widget metadata is incomplete "
@@ -732,23 +1153,66 @@ def _get_widget_values_from_saved_inputs(
             len(widgets_values),
             consumed_widget_names,
         )
-        return None
+        return class_specs
 
-    return result
+    return saved_specs
 
 
-def _get_widget_values(class_type: str, linked_names: set, widgets_values, node_inputs: list | None = None) -> dict:
+def _get_widget_values(
+    class_type: str,
+    linked_names: set,
+    widgets_values,
+    node_inputs: list | None = None,
+    widgets_values_named: dict | None = None,
+) -> dict:
     """
-    Return {widget_name: value} by aligning widgets_values with the full ordered
-    widget list for the node class, including hidden control-after-generate
-    widgets that ComfyUI stores next to controlled numeric widgets.
+    Return {widget_name: value} by aligning widgets_values_named or widgets_values
+    with the node's active V1/V3 widget list, including COMFY_DYNAMICCOMBO_V3
+    dotted sub-inputs and control-after-generate companion widgets.
     """
     result = {}
-    if isinstance(widgets_values, dict):
-        for spec in _iter_widget_specs(class_type, linked_names):
+
+    named_values = (
+        widgets_values_named
+        if isinstance(widgets_values_named, dict) and widgets_values_named
+        else (widgets_values if isinstance(widgets_values, dict) else None)
+    )
+    if named_values is not None:
+        specs = list(
+            _iter_widget_specs(
+                class_type,
+                linked_names,
+                widgets_values=named_values,
+                node_inputs=node_inputs,
+            )
+            or []
+        )
+        active_names = set()
+        dynamic_prefixes = set()
+        for spec in specs:
             name = spec["name"]
-            if not spec["skip"] and name in widgets_values:
-                result[name] = widgets_values[name]
+            active_names.add(name)
+            if spec["input_type"] == _V3_DYNAMIC_COMBO_TYPE:
+                dynamic_prefixes.add(f"{name}.")
+            if not spec["skip"] and name in named_values:
+                result[name] = named_values[name]
+
+        # Preserve any active widget-backed inputs declared in node_inputs that
+        # were not covered by class specs (e.g. custom frontend widgets), while
+        # excluding stale sub-inputs from unselected DynamicCombo options.
+        for inp in node_inputs or []:
+            widget_name = (inp.get("widget") or {}).get("name")
+            if not widget_name:
+                continue
+            input_name = inp.get("name") or widget_name
+            if input_name in result or input_name in linked_names or widget_name in linked_names:
+                continue
+            if input_name not in active_names and any(input_name.startswith(p) for p in dynamic_prefixes):
+                continue
+            if input_name in named_values:
+                result[input_name] = named_values[input_name]
+            elif widget_name in named_values:
+                result[input_name] = named_values[widget_name]
         return result
 
     if not isinstance(widgets_values, list):
@@ -759,17 +1223,7 @@ def _get_widget_values(class_type: str, linked_names: set, widgets_values, node_
         )
         return result
 
-    if node_inputs:
-        saved_result = _get_widget_values_from_saved_inputs(
-            class_type,
-            linked_names,
-            node_inputs,
-            widgets_values,
-        )
-        if saved_result is not None:
-            return saved_result
-
-    for spec in _iter_widget_specs(class_type, linked_names):
+    for spec in _resolve_positional_widget_specs(class_type, linked_names, widgets_values, node_inputs):
         index = spec["index"]
         if index >= len(widgets_values):
             break
@@ -778,9 +1232,25 @@ def _get_widget_values(class_type: str, linked_names: set, widgets_values, node_
     return result
 
 
-def _next_controlled_value(value, input_type: str, opts: dict, mode: str):
+def _next_controlled_value(value, input_type, opts: dict, mode: str):
     mode = str(mode).lower()
     if mode in ("fixed", "none", ""):
+        return value
+
+    if isinstance(input_type, list) or input_type == "COMBO":
+        options = input_type if isinstance(input_type, list) else opts.get("options")
+        if not isinstance(options, list) or not options:
+            return value
+        if mode == "randomize":
+            return random.choice(options)
+        try:
+            idx = options.index(value)
+        except ValueError:
+            idx = 0
+        if mode == "increment":
+            return options[(idx + 1) % len(options)]
+        if mode == "decrement":
+            return options[(idx - 1) % len(options)]
         return value
 
     min_value = opts.get("min", 0)
@@ -822,12 +1292,14 @@ def _apply_control_after_generate_to_nodes(nodes_list: list, location: str) -> t
         if not class_type or not isinstance(widgets_values, list):
             continue
 
+        node_inputs = node.get("inputs") or []
         linked_names = {
             inp.get("name")
-            for inp in (node.get("inputs") or [])
+            for inp in node_inputs
             if inp.get("name") and inp.get("link") is not None
         }
-        for spec in _iter_widget_specs(class_type, linked_names):
+        named_values = node.get("widgets_values_named")
+        for spec in _resolve_positional_widget_specs(class_type, linked_names, widgets_values, node_inputs):
             value_index = spec["index"]
             control_index = spec["control_index"]
             if control_index is None or control_index >= len(widgets_values):
@@ -854,6 +1326,8 @@ def _apply_control_after_generate_to_nodes(nodes_list: list, location: str) -> t
             if new_value == old_value:
                 continue
             widgets_values[value_index] = new_value
+            if isinstance(named_values, dict) and spec["name"] in named_values:
+                named_values[spec["name"]] = new_value
             changed += 1
             log.debug(
                 "[Subworkflow] control-after-generate updated %s node %s %s from %r to %r (%s)",
@@ -919,7 +1393,7 @@ def build_expansion(
     boundary_outputs_info = boundary_outputs_info or info["raw_outputs"]
 
     if is_ui_format(data):
-        return _build_expansion_ui(
+        output_refs, graph = _build_expansion_ui(
             data,
             outer_inputs,
             runtime_inputs_info,
@@ -927,14 +1401,45 @@ def build_expansion(
             boundary_inputs_info,
             boundary_outputs_info,
         )
-    return _build_expansion_api(
-        data,
-        outer_inputs,
-        runtime_inputs_info,
-        selected_outputs_info,
-        boundary_inputs_info,
-        boundary_outputs_info,
-    )
+    else:
+        output_refs, graph = _build_expansion_api(
+            data,
+            outer_inputs,
+            runtime_inputs_info,
+            selected_outputs_info,
+            boundary_inputs_info,
+            boundary_outputs_info,
+        )
+    return _wrap_expansion_outputs(graph, output_refs), graph
+
+
+def _wrap_expansion_outputs(graph: GraphBuilder, output_refs: list) -> list:
+    """
+    Wrap each expansion output slot so ComfyUI's subgraph result resolver
+    preserves list outputs without flattening items across slots.
+
+    - Linked outputs (referencing a node in `graph`) are routed through an
+      internal SWF_SubworkflowOutputCollector node (`is_input_list=True`,
+      `is_output_list=False`), whose cached output is a length-1 list
+      `[[item0, item1, ...]]`.
+    - Direct literal / passthrough values are wrapped in a 1-element list
+      `[val]` so `merge_result_data` (with `OUTPUT_IS_LIST=True`) unpacks
+      them back to a single-item slot `[val]` without mistaking 2-element
+      Python lists for graph links.
+    """
+    wrapped = []
+    for idx, ref in enumerate(output_refs):
+        if _is_graph_link(ref) and ref[0] in graph.nodes:
+            collector_id = f"__swf_out_{idx}"
+            while collector_id in graph.nodes:
+                collector_id = f"_{collector_id}"
+            collector = graph.node(SWF_SUBWORKFLOW_OUTPUT_COLLECTOR, id=collector_id)
+            _hide_expanded_node_display(collector)
+            collector.set_input("value", ref)
+            wrapped.append(collector.out(0))
+        else:
+            wrapped.append([ref])
+    return wrapped
 
 
 def build_modifier_source_expansion(data: dict, outer_inputs: dict):
@@ -1025,6 +1530,12 @@ def _validate_outer_runtime_inputs(inputs_info: list[dict], outer_inputs: dict, 
                 f"from {workflow_format} boundary node {inp.get('node_id')}, "
                 f"but received {type(value).__name__}. Connect a VIDEO output, "
                 "not IMAGE frames."
+            )
+        if expected_type == "STRING" and not isinstance(value, str):
+            raise TypeError(
+                f"Subworkflow input {i} ({key}) '{inp.get('slot_name')}' expects STRING "
+                f"from {workflow_format} boundary node {inp.get('node_id')}, "
+                f"but received {type(value).__name__} ({value!r})."
             )
 
 
@@ -1171,7 +1682,7 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
     sg_bypass_sources = _build_bypass_sources(sg_nodes, sg_link_map)
     sg_value_sources = _build_widget_value_sources(sg_nodes, subgraph_defs={})
 
-    # Build outer_values_by_slot: {subgraph_input_slot_index → resolved value}
+    # Build outer_values_by_slot: {subgraph_input_slot_index -> resolved value}
     sg_input_name_to_slot = {inp.get("name"): i for i, inp in enumerate(sg_inputs_def)}
     outer_values_by_slot: dict[int, object] = {}
     for outer_inp in (outer_node.get("inputs") or []):
@@ -1254,12 +1765,18 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
                 else:
                     src = sg_link_map.get(str(link_id))
                     if src and str(src[0]) == input_node_id:
-                        pass  # outer not wired — fall through to inner widget default
+                        pass  # outer not wired -- fall through to inner widget default
                     else:
                         linked_names.add(name)
                         log.warning("[Subworkflow] subgraph node %s (%s) input %r unresolved", nid, ct, name)
 
-        for wname, val in _get_widget_values(ct, linked_names, widgets_values, node_inputs).items():
+        for wname, val in _get_widget_values(
+            ct,
+            linked_names,
+            widgets_values,
+            node_inputs,
+            widgets_values_named=node.get("widgets_values_named"),
+        ).items():
             gb_node.set_input(wname, val)
 
     # Collect output refs from the subgraph's virtual outputNode.
@@ -1365,7 +1882,7 @@ def _build_expansion_ui(
 
     graph = GraphBuilder()
     node_refs: dict = {}
-    subgraph_outputs: dict = {}  # nid → [output_ref, ...]
+    subgraph_outputs: dict = {}  # nid -> [output_ref, ...]
 
     def resolve_input_boundary_value(node_id: str):
         value = fi_value.get(node_id)
@@ -1474,7 +1991,13 @@ def _build_expansion_ui(
                     log.warning("[Subworkflow] node %s (%s) input %r: link %s not in link_map",
                                 nid, ct, name, link_id)
 
-        for wname, val in _get_widget_values(ct, linked_names, widgets_values, node_inputs).items():
+        for wname, val in _get_widget_values(
+            ct,
+            linked_names,
+            widgets_values,
+            node_inputs,
+            widgets_values_named=node.get("widgets_values_named"),
+        ).items():
             gb_node.set_input(wname, val)
 
     # Collect output refs from Subworkflow Output nodes.

@@ -32,15 +32,15 @@ class _UnboundedOutputTypes:
         return iter(())
 
 
-class _UnboundedFalseSeq:
-    """Infinite False iterator so merge_result_data zips correctly for any output count."""
+class _UnboundedTrueSeq:
+    """Infinite True iterator so merge_result_data unpacks collector-wrapped list/scalar outputs."""
     def __getitem__(self, idx):
-        return False
+        return True
     def __len__(self):
         return 0
     def __iter__(self):
         while True:
-            yield False
+            yield True
 
 
 def _apply_primitive_overrides(data: dict, kwargs: dict) -> dict:
@@ -508,10 +508,13 @@ class SubworkflowModifierSourceFromURL(BaseSubworkflow):
 
 
 _DYNAMIC_RETURN = _UnboundedOutputTypes()
+_DYNAMIC_OUTPUT_IS_LIST = _UnboundedTrueSeq()
 for _cls in (Subworkflow, SubworkflowFromURL, SubworkflowModifierSource, SubworkflowModifierSourceFromURL):
     # Pre-set so GET_SCHEMA() doesn't overwrite with the empty list that outputs=[] produces.
     # Returning '*' for any slot index lets validation accept connections to any output slot.
+    # Returning True for OUTPUT_IS_LIST lets merge_result_data unpack collector-wrapped outputs
+    # so inner ComfyUI list outputs are preserved without flattening across slots.
     _cls._RETURN_TYPES = _DYNAMIC_RETURN
     _cls._RETURN_NAMES = []
-    _cls._OUTPUT_IS_LIST = _UnboundedFalseSeq()
+    _cls._OUTPUT_IS_LIST = _DYNAMIC_OUTPUT_IS_LIST
     _cls._OUTPUT_TOOLTIPS = []

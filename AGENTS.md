@@ -5,9 +5,9 @@
 This repository is a ComfyUI custom node package. Python source files live at the repository root:
 
 - `__init__.py` registers the extension, web directory, nodes, and server routes.
-- `nodes.py` defines the V3 `SubworkflowInput` and `SubworkflowOutput` passthrough nodes.
-- `workflow_node.py` defines the V3 `Subworkflow` node wrapper.
-- `workflow_utils.py` contains workflow loading, I/O discovery, and graph expansion logic.
+- `nodes.py` defines the V3 `SubworkflowInput`, `SubworkflowOutput`, and `SubworkflowModifier` boundary nodes, plus the internal dev-only `SubworkflowOutputCollector` (`SWF_SubworkflowOutputCollector`) used to preserve list outputs across subgraph expansion.
+- `workflow_node.py` defines the V3 `Subworkflow`, `SubworkflowFromURL`, `SubworkflowModifierSource`, and deprecated `SubworkflowModifierSourceFromURL` node wrappers, with dynamic `_RETURN_TYPES` and `_OUTPUT_IS_LIST` (`_UnboundedTrueSeq`).
+- `workflow_utils.py` contains workflow loading, I/O discovery, V1/V3 widget alignment, bypass rewiring, and graph expansion logic.
 - `server_routes.py` exposes HTTP routes used by the UI extension.
 - `js/subworkflow.js` contains browser-side ComfyUI behavior for dynamic slots.
 
@@ -35,8 +35,11 @@ JavaScript should stay scoped to ComfyUI extension behavior in `js/subworkflow.j
 - The `at execution` option controls whether the inner workflow is reloaded for every execution or kept loaded so ComfyUI-style widget state updates can persist.
 - `Subworkflow Input` and `Subworkflow Output` must remain usable as passthrough nodes when the workflow is executed standalone.
 - When an inner workflow is expanded, `Subworkflow Input` values come from the outer `Subworkflow` inputs and `Subworkflow Output` values become the outer outputs.
-- Preserve support for UI-format workflows, API-format workflows, UI subgraphs, UUID node types resolved through `properties["Node name for S&R"]`, list and object link shapes, and list or dictionary widget values.
-- Keep type information on dynamic slots accurate where it is available. Runtime validation should raise clear errors for known concrete type mismatches instead of letting confusing downstream errors surface.
+- Preserve support for UI-format workflows, API-format workflows, UI subgraphs, UUID node types resolved through `properties["Node name for S&R"]`, list and object link shapes, list/dictionary `widgets_values`, and `widgets_values_named`.
+- Preserve ComfyUI V3 inner-node widget resolution in `workflow_utils.py`: `COMFY_DYNAMICCOMBO_V3` recursive dotted sub-inputs (e.g., `TextGenerate`), `COMFY_AUTOGROW_V3`, widget-backed `MultiType` inputs, socketless V3 widgets, `GET_SCHEMA()` fallback, and nested/combo `control_after_generate` mutations.
+- Preserve ComfyUI list output propagation: `build_expansion()` routes linked inner outputs through `SWF_SubworkflowOutputCollector` (`is_input_list=True`, `is_output_list=False`) and wraps direct literals in `[val]`, while outer subworkflow classes expose `_OUTPUT_IS_LIST = _UnboundedTrueSeq()` so `merge_result_data()` unpacks both list and scalar outputs without cross-slot flattening.
+- Match bypassed (`mode=4`) inner node sockets by compatible type before falling back to slot index in `_build_bypass_sources()`.
+- Keep type information on dynamic slots accurate where it is available. Runtime validation (`_validate_outer_runtime_inputs`) should raise clear errors for known concrete type mismatches (such as `VIDEO` and `STRING`) instead of letting confusing downstream errors surface.
 
 ## Testing Guidelines
 
