@@ -303,7 +303,17 @@ def _copy_slot_info(slot: dict) -> dict:
         "type": slot.get("type") or "*",
         "order": int(slot.get("order", 0)),
     }
-    for optional_key in ("default", "options", "multiline", "min", "max", "step", "is_output_list"):
+    for optional_key in (
+        "default",
+        "schema_default",
+        "has_fallback",
+        "options",
+        "multiline",
+        "min",
+        "max",
+        "step",
+        "is_output_list",
+    ):
         if optional_key in slot:
             result[optional_key] = slot[optional_key]
     return result
@@ -669,8 +679,13 @@ def _lookup_node_output_is_list(class_type: str, slot_index: int) -> bool | None
 def _apply_widget_meta_from_spec(slot_info: dict, spec_type: str | None, spec_opts: dict):
     """
     Enrich a SubworkflowInput slot dict with UI widget metadata (`options`,
-    `multiline`, `min`, `max`, `step`, and fallback `default`) inferred from
-    downstream node input schemas.
+    `multiline`, `min`, `max`, `step`, and `schema_default` / `default`)
+    inferred from downstream node input schemas.
+
+    When the inner SubworkflowInput has a dynamic fallback node (`has_fallback`
+    is True and `default` is None), downstream schema defaults are recorded in
+    `schema_default` instead of `default` so runtime override checks do not
+    confuse a downstream schema default with a static fallback literal.
     """
     slot_type = slot_info.get("type") or "*"
     if slot_type == "*" and spec_type:
@@ -680,36 +695,40 @@ def _apply_widget_meta_from_spec(slot_info: dict, spec_type: str | None, spec_op
     if not isinstance(spec_opts, dict):
         return
 
+    has_fallback = bool(slot_info.get("has_fallback"))
+
+    def _record_schema_default(coerced_val):
+        if coerced_val is None:
+            return
+        if "schema_default" not in slot_info:
+            slot_info["schema_default"] = coerced_val
+        if not has_fallback and slot_info.get("default") is None:
+            slot_info["default"] = coerced_val
+
     if slot_type == "COMBO" or (spec_type == "COMBO" and slot_type in ("*", "COMBO")):
         options = spec_opts.get("options")
         if isinstance(options, (list, tuple)) and options and "options" not in slot_info:
             slot_info["options"] = list(options)
-        if slot_info.get("default") is None and "default" in spec_opts:
-            slot_info["default"] = spec_opts["default"]
-        elif slot_info.get("default") is None and slot_info.get("options"):
-            slot_info["default"] = slot_info["options"][0]
+        if "default" in spec_opts:
+            _record_schema_default(spec_opts["default"])
+        elif slot_info.get("options"):
+            _record_schema_default(slot_info["options"][0])
     elif slot_type == "STRING":
         if spec_opts.get("multiline"):
             slot_info["multiline"] = True
-        if slot_info.get("default") is None and "default" in spec_opts:
-            coerced = _coerce_primitive_default(spec_opts["default"], "STRING")
-            if coerced is not None:
-                slot_info["default"] = coerced
+        if "default" in spec_opts:
+            _record_schema_default(_coerce_primitive_default(spec_opts["default"], "STRING"))
     elif slot_type == "BOOLEAN":
-        if slot_info.get("default") is None and "default" in spec_opts:
-            coerced = _coerce_primitive_default(spec_opts["default"], "BOOLEAN")
-            if coerced is not None:
-                slot_info["default"] = coerced
+        if "default" in spec_opts:
+            _record_schema_default(_coerce_primitive_default(spec_opts["default"], "BOOLEAN"))
     elif slot_type in ("INT", "FLOAT"):
         for num_key in ("min", "max", "step"):
             if num_key in spec_opts and num_key not in slot_info:
                 val = spec_opts[num_key]
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     slot_info[num_key] = val
-        if slot_info.get("default") is None and "default" in spec_opts:
-            coerced = _coerce_primitive_default(spec_opts["default"], slot_type)
-            if coerced is not None:
-                slot_info["default"] = coerced
+        if "default" in spec_opts:
+            _record_schema_default(_coerce_primitive_default(spec_opts["default"], slot_type))
 
 
 def _build_ui_scope(
@@ -1065,12 +1084,14 @@ def _discover_scope_io_ui(
             slot_order = _boundary_slot_order(node)
             slot_type = _boundary_output_type(node)
             default, fallback_node = _extract_ui_input_default_and_fallback_node(local_nid, scope, slot_type)
+            has_fallback = fallback_node is not None
             entry = {
                 "node_id": full_nid,
                 "slot_name": slot_name,
                 "type": slot_type,
                 "order": slot_order,
                 "default": default,
+                "has_fallback": has_fallback,
             }
             if fallback_node is not None and _node_class_type(fallback_node) == "PrimitiveStringMultiline":
                 entry["multiline"] = True
@@ -1255,6 +1276,7 @@ def _discover_workflow_io_api(data: dict) -> tuple[list[dict], list[dict], list[
         slot_order = _api_slot_order(node_inputs)
         if ct == SWF_SUBWORKFLOW_INPUT:
             value_input = node_inputs.get("value")
+            has_fallback = value_input is not None
             default = None if _is_api_link(value_input) else value_input
             downstream_specs = _infer_api_downstream_specs(str(nid), data)
             slot_type = (
@@ -1269,6 +1291,7 @@ def _discover_workflow_io_api(data: dict) -> tuple[list[dict], list[dict], list[
                 "type": slot_type,
                 "order": slot_order,
                 "default": default,
+                "has_fallback": has_fallback,
             }
             for st, sopts in downstream_specs:
                 _apply_widget_meta_from_spec(entry, st, sopts)

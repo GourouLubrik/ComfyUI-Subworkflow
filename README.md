@@ -7,7 +7,7 @@
 > Key fork additions over upstream `v1.3.0`:
 > - Full ComfyUI V3 node API widget resolution inside inner UI workflows (`COMFY_DYNAMICCOMBO_V3`, `COMFY_AUTOGROW_V3`, widget-backed `MultiType`, `widgets_values_named`, `GET_SCHEMA()` fallback, and nested/combo `control_after_generate`) — fixing nodes such as `TextGenerate`.
 > - Proper ComfyUI list output propagation (`OUTPUT_IS_LIST` / `is_output_list=True`) across `Subworkflow` boundaries via an internal `SWF_SubworkflowOutputCollector` node, plus per-slot `is_output_list` UI grid-socket indicators.
-> - Inline outer override widgets for `INT`, `FLOAT`, `STRING` (including multiline dialog), `BOOLEAN`, and `COMBO` inputs with schema-inferred options, defaults, and numeric bounds.
+> - Native ComfyUI outer parameter widgets (`number`, `text`/multiline `customtext`, `toggle`, `combo`) for `INT`, `FLOAT`, `STRING`, `BOOLEAN`, and `COMBO` inputs — visible in ComfyUI's Right Side Panel and Nodes 2.0, with proper `label` and `localized_name` display when externally connected.
 > - Deterministic slot ordering via optional `order` widgets on `Subworkflow Input`, `Subworkflow Output`, and `Subworkflow Modifier`.
 > - Boundary nodes (`Subworkflow Input` / `Output` / `Modifier`) supported inside native ComfyUI subgraphs (including nested subgraphs).
 > - Graph correctness & hardening: muted node (`mode=2`) skipping, type-first bypass (`mode=4`) matching, chained bypasses, explicit `value` socket binding, dead-branch pruning (preserving inner `OUTPUT_NODE`s), recursion/cycle detection, API concrete type inference, multi-user workflows directory + path-traversal blocking, non-blocking async HTTP routes, and SHA-256 content-hash execution caching.
@@ -133,12 +133,20 @@ The modifier node takes an input value, passes it through to its output, and als
 
 ![Example workflow using Modifier Nodes](./assets/readme_modifier.png)
 
-## User Value Entry ![New](https://img.shields.io/badge/NEW-green)
+## User Value Entry (Native Widgets & Side Panel) ![New](https://img.shields.io/badge/NEW-green)
 
-For `Subworkflow Input` nodes with `INT`, `FLOAT`, `STRING` (including multiline text dialog), `BOOLEAN`, or `COMBO` types, users can now set the value directly on the `Subworkflow` node without linking a separate node. 
-This allows for more compact workflows when you simply want to set a number for the inner workflow.
-When an node is linked to the input of such a node, the linked node value will take precedence over the set value.
-The value input can also be disabled; the linked input of the inner input will use as fallback value. 
+For `Subworkflow Input` nodes with `INT`, `FLOAT`, `STRING` (single-line or multiline), `BOOLEAN`, or `COMBO` types, the outer `Subworkflow` node exposes a **single native ComfyUI widget** per parameter. Because standard native widgets are used, every parameter appears cleanly in ComfyUI's **Right Side Panel (Parameters)** and **Nodes 2.0**, and externally connected inputs always retain their `slot_name` label.
+
+**How inner fallback vs. override works (no input / reset to default = internal workflow value):**
+- **Connected wire always wins:** If another node is wired into an input socket, that connection always takes precedence over the widget value (and the widget is shown disabled while linked).
+- **Using the internal workflow's fallback value:** Leave a parameter untouched at its default value—or clear/reset it—to let the inner workflow's fallback node run:
+  - **`STRING`:** Leave empty (`""`) or at the inner primitive's default text to use the internal workflow value; type any text to override it.
+  - **`COMBO`:** Select `(inner fallback)` to use the internal workflow value; choose any option to override it.
+  - **`INT` / `FLOAT`:** Leave at the initial default value (the inner primitive's value, or `0` / schema default for dynamic inner nodes like a randomized seed) to use the internal workflow value; enter another number to override it.
+  - **`BOOLEAN`:** Leave at the inner primitive's default state (or `(inner fallback)` when backed by a dynamic inner boolean node) to use the internal workflow value; toggle/select `true` or `false` to override it.
+- **One-click reset:** Right-click the `Subworkflow` node and choose **Reset inputs to inner defaults** to restore all unconnected parameters back to their inner workflow fallback values.
+- **No inner fallback:** If an inner `Subworkflow Input` has no fallback node connected, the native widget value is always passed directly into the subworkflow.
+- **Backwards compatibility:** Workflows saved with older `{ use, val }` override widgets are migrated automatically on load.
 
 ![Example usage where one input is linked, one input value is enabled and set, and one is disabled so inner workflow input value is used.](./assets/readme_widgetvalue.png)
 
@@ -201,6 +209,7 @@ ComfyUI workflow JSON appears in a few different shapes depending on how it was 
 
 ### Version History
 
+- v1.3.0+fork.3 (GourouLubrik fork, fully vibe coded by Google Gemini 4.0 Neon) - Replaced custom canvas override widgets with single native ComfyUI widgets (`node.addWidget` / `ComfyWidgets.STRING`) so all subworkflow parameters appear in ComfyUI's Right Side Panel and Nodes 2.0; fixed missing labels on externally connected inputs by populating `label` and `localized_name` on slots and widgets; added `has_fallback` / `schema_default` metadata so untouched, empty, or reset-to-default parameters cleanly use internal workflow fallback values (with a right-click **Reset inputs to inner defaults** action and automatic legacy `{use, val}` migration).
 - v1.3.0+fork.2 (GourouLubrik fork, fully vibe coded by Google Gemini 4.0 Neon) - Fixed muted (`mode=2`) nodes, explicit `value` socket binding, nested subgraphs, chained bypasses, recursion/cycle detection, dead-branch pruning (preserving `OUTPUT_NODE`s), core primitive defaults, and API concrete type inference; added multi-user workflow path resolution with path-traversal protection, non-blocking async file routes, and SHA-256 content-hash execution caching; added deterministic `order` slot sorting, boundary nodes inside native/nested subgraphs, per-slot `is_output_list` UI grid-socket indicators, and inline outer override widgets for `INT`, `FLOAT`, `STRING` (multiline dialog), `BOOLEAN`, and `COMBO`.
 - v1.3.0+fork.1 (GourouLubrik fork, fully vibe coded by Google Gemini 4.0 Neon) - Added full ComfyUI V3 API widget resolution for inner UI workflows (`COMFY_DYNAMICCOMBO_V3` / `TextGenerate`, `COMFY_AUTOGROW_V3`, widget-backed `MultiType`, `widgets_values_named`, `GET_SCHEMA()`, and nested/combo `control_after_generate`); added ComfyUI list output support via internal `SWF_SubworkflowOutputCollector` and `_UnboundedTrueSeq` (`_OUTPUT_IS_LIST`); fixed bypassed (`mode=4`) node rewiring to match socket types first; added early outer `STRING` runtime type validation.
 - v1.3.0 - `Subworkflow Modifier Source` now selects a loaded file- or URL-backed `Subworkflow` through a native dropdown, shares its parsed workflow data per execution, and prunes unrelated sampler/output branches to prevent duplicate renders. The URL-specific source remains as deprecated compatibility support.

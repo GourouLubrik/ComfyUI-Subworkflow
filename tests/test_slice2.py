@@ -194,6 +194,9 @@ def _make_comfy_mocks(user_dir: str):
         "SWF_SubworkflowOutputCollector": MockBoundary,
     }
     mods["nodes"] = nodes_mod
+    aiohttp_mod = types.ModuleType("aiohttp")
+    aiohttp_mod.web = types.SimpleNamespace(Request=object, json_response=lambda x: x)
+    mods["aiohttp"] = aiohttp_mod
     return mods
 
 

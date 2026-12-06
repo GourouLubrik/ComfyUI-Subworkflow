@@ -49,6 +49,7 @@ class _UnboundedTrueSeq:
 
 
 _OVERRIDABLE_PRIMITIVE_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
+SWF_FALLBACK_SENTINEL = "(inner fallback)"
 
 
 def _coerce_override_value(val, slot_type: str):
@@ -62,21 +63,80 @@ def _coerce_override_value(val, slot_type: str):
         return float(val)
     if slot_type == "BOOLEAN":
         if isinstance(val, str):
-            return val.strip().lower() in {"1", "true", "yes", "on"}
+            low = val.strip().lower()
+            if low in {"1", "true", "yes", "on"}:
+                return True
+            if low in {"0", "false", "no", "off"}:
+                return False
+            raise ValueError(f"Unrecognized boolean string: {val!r}")
         return bool(val)
     if slot_type == "STRING":
         return "" if val is None else str(val)
     return val
 
 
+def _values_match_default(coerced, default_val, slot_type: str) -> bool:
+    if default_val is None:
+        return False
+    try:
+        coerced_default = _coerce_override_value(default_val, slot_type)
+    except (TypeError, ValueError):
+        return False
+    if slot_type == "FLOAT":
+        return abs(float(coerced) - float(coerced_default)) <= 1e-9
+    return coerced == coerced_default
+
+
+def _native_override_uses_fallback(raw_val, coerced, inp_info: dict, slot_type: str) -> bool:
+    """
+    Determine whether a single native widget value should defer to the inner
+    workflow's fallback connection ("no input / at default -> use internal
+    workflow value").
+    """
+    if raw_val is None or raw_val == SWF_FALLBACK_SENTINEL:
+        return True
+
+    has_fallback = bool(inp_info.get("has_fallback"))
+    if not has_fallback:
+        return False
+
+    if slot_type == "STRING":
+        if coerced == "":
+            return True
+        return _values_match_default(coerced, inp_info.get("default"), slot_type)
+
+    if slot_type == "COMBO":
+        if coerced == "":
+            return True
+        return _values_match_default(coerced, inp_info.get("default"), slot_type)
+
+    if slot_type == "BOOLEAN":
+        if inp_info.get("default") is not None:
+            return _values_match_default(coerced, inp_info.get("default"), slot_type)
+        # Dynamic boolean fallback uses combo ["(inner fallback)", "true", "false"],
+        # so any non-sentinel boolean value is an explicit override.
+        return False
+
+    if slot_type in ("INT", "FLOAT"):
+        baseline = inp_info.get("default")
+        if baseline is None:
+            baseline = inp_info.get("schema_default")
+        if baseline is None:
+            baseline = 0 if slot_type == "INT" else 0.0
+        return _values_match_default(coerced, baseline, slot_type)
+
+    return False
+
+
 def _apply_primitive_overrides(data: dict, kwargs: dict) -> dict:
     """
     For INT/FLOAT/STRING/BOOLEAN/COMBO inputs where the outer slot is not
-    connected and the override widget has its switch enabled, substitute the
-    widget value so build_expansion uses it instead of the inner fallback node.
+    connected, apply the outer widget value unless it is unset / at its inner
+    fallback default.
 
-    The frontend sends a single widget named swf_override_i whose value is a dict
-    {"use": bool, "val": value}.
+    Accepts both:
+    - Single native ComfyUI widget values (int, float, str, bool) on swf_override_i
+    - Legacy dict values {"use": bool, "val": value} from older saved workflows
     """
     info = get_workflow_interface(data)
     effective = dict(kwargs)
@@ -87,20 +147,50 @@ def _apply_primitive_overrides(data: dict, kwargs: dict) -> dict:
         key = f"swf_in_{i}"
         if effective.get(key) is not None:
             continue  # connected node takes priority
-        override = effective.get(f"swf_override_{i}")
-        if isinstance(override, dict) and override.get("use"):
+        override_key = f"swf_override_{i}"
+        if override_key not in effective:
+            continue
+        override = effective.get(override_key)
+
+        if isinstance(override, dict) and "use" in override:
+            # Legacy {"use": bool, "val": value} format
+            if not override.get("use"):
+                continue
             raw_val = override.get("val")
+            if raw_val is None or raw_val == SWF_FALLBACK_SENTINEL:
+                continue
             try:
                 effective[key] = _coerce_override_value(raw_val, slot_type)
             except (TypeError, ValueError) as e:
                 log.warning(
-                    "[Subworkflow] ignoring invalid %s override for input %d (%r): %r (%s)",
+                    "[Subworkflow] ignoring invalid legacy %s override for input %d (%r): %r (%s)",
                     slot_type,
                     i,
                     inp_info.get("slot_name"),
                     raw_val,
                     e,
                 )
+            continue
+
+        # Single native ComfyUI widget value
+        if override is None or override == SWF_FALLBACK_SENTINEL:
+            continue
+        try:
+            coerced = _coerce_override_value(override, slot_type)
+        except (TypeError, ValueError) as e:
+            log.warning(
+                "[Subworkflow] ignoring invalid %s override for input %d (%r): %r (%s)",
+                slot_type,
+                i,
+                inp_info.get("slot_name"),
+                override,
+                e,
+            )
+            continue
+
+        if _native_override_uses_fallback(override, coerced, inp_info, slot_type):
+            continue
+        effective[key] = coerced
     return effective
 
 
