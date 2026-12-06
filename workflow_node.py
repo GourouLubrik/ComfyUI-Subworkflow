@@ -17,7 +17,12 @@ from .workflow_utils import (
     apply_control_after_generate,
     validate_workflow_nodes_installed,
     get_workflow_interface,
+    get_workflow_file_fingerprint,
+    get_workflow_data_fingerprint,
+    workflow_has_active_control_after_generate,
 )
+
+MAX_SUBWORKFLOW_DEPTH = 16
 
 log = configure_logger("ComfyUI-Subworkflow")
 
@@ -43,26 +48,59 @@ class _UnboundedTrueSeq:
             yield True
 
 
+_OVERRIDABLE_PRIMITIVE_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
+
+
+def _coerce_override_value(val, slot_type: str):
+    if slot_type == "INT":
+        if isinstance(val, bool):
+            return int(val)
+        return int(round(float(val)))
+    if slot_type == "FLOAT":
+        if isinstance(val, bool):
+            return float(int(val))
+        return float(val)
+    if slot_type == "BOOLEAN":
+        if isinstance(val, str):
+            return val.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(val)
+    if slot_type == "STRING":
+        return "" if val is None else str(val)
+    return val
+
+
 def _apply_primitive_overrides(data: dict, kwargs: dict) -> dict:
     """
-    For INT/FLOAT inputs where the outer slot is not connected and the override
-    widget has its switch enabled, substitute the widget value so build_expansion
-    uses it instead of the inner fallback node.
+    For INT/FLOAT/STRING/BOOLEAN/COMBO inputs where the outer slot is not
+    connected and the override widget has its switch enabled, substitute the
+    widget value so build_expansion uses it instead of the inner fallback node.
 
     The frontend sends a single widget named swf_override_i whose value is a dict
-    {"use": bool, "val": number}.
+    {"use": bool, "val": value}.
     """
     info = get_workflow_interface(data)
     effective = dict(kwargs)
     for i, inp_info in enumerate(info["inputs"]):
-        if inp_info.get("type") not in ("INT", "FLOAT"):
+        slot_type = inp_info.get("type")
+        if slot_type not in _OVERRIDABLE_PRIMITIVE_TYPES:
             continue
         key = f"swf_in_{i}"
         if effective.get(key) is not None:
             continue  # connected node takes priority
         override = effective.get(f"swf_override_{i}")
         if isinstance(override, dict) and override.get("use"):
-            effective[key] = override.get("val")
+            raw_val = override.get("val")
+            try:
+                effective[key] = _coerce_override_value(raw_val, slot_type)
+            except (TypeError, ValueError) as e:
+                log.warning(
+                    "[Subworkflow] ignoring invalid %s override for input %d (%r): %r (%s)",
+                    slot_type,
+                    i,
+                    inp_info.get("slot_name"),
+                    raw_val,
+                    e,
+                )
     return effective
 
 
@@ -88,14 +126,65 @@ class BaseSubworkflow(io.ComfyNode):
         return missing_inputs
 
     @classmethod
-    def fingerprint_inputs(cls, *args, **kwargs):
-        # The inner workflow can change between runs by file reload or by cached
-        # control-after-generate mutations, even when outer inputs are unchanged.
+    def _override_fingerprint_part(cls, kwargs: dict) -> str:
+        overrides = sorted(
+            (k, v) for k, v in kwargs.items() if k.startswith("swf_override_")
+        )
+        return repr(overrides) if overrides else ""
+
+    @classmethod
+    def _compute_fingerprint(cls, **kwargs):
         return float("NaN")
+
+    @classmethod
+    def fingerprint_inputs(cls, *args, **kwargs):
+        try:
+            return cls._compute_fingerprint(**kwargs)
+        except Exception as e:
+            log.debug("[Subworkflow] fingerprint fallback to NaN for %s: %s", cls.__name__, e)
+            return float("NaN")
 
     _loaded_workflows: dict[str, dict] = {}
     _loaded_workflow_instances: dict[str, tuple[str, dict]] = {}
     _prompt_workflows = weakref.WeakKeyDictionary()
+    _prompt_expansion_chain = weakref.WeakKeyDictionary()
+
+    @classmethod
+    def _check_and_record_recursion(cls, dynprompt, instance_id: str | None, cache_key: str):
+        if dynprompt is None or instance_id is None:
+            return
+        try:
+            chain = cls._prompt_expansion_chain.setdefault(dynprompt, {})
+        except TypeError:
+            return
+
+        uid = str(instance_id)
+        parts = uid.split(":")
+        ancestor_keys = []
+        for i in range(1, len(parts)):
+            prefix = ":".join(parts[:i])
+            if prefix in chain:
+                ancestor_keys.append((prefix, chain[prefix]))
+
+        for _, anc_key in ancestor_keys:
+            if anc_key == cache_key:
+                cycle = " -> ".join([k for _, k in ancestor_keys] + [cache_key])
+                raise ValueError(f"Recursive subworkflow cycle detected: {cycle}")
+
+        if len(ancestor_keys) >= MAX_SUBWORKFLOW_DEPTH:
+            raise ValueError(
+                f"Subworkflow nesting depth exceeded limit ({MAX_SUBWORKFLOW_DEPTH}) at node {uid!r}."
+            )
+
+        chain[uid] = cache_key
+
+    @classmethod
+    def _get_cached_workflow_data(cls, cache_key: str, instance_id: str | None = None) -> dict | None:
+        if instance_id is not None:
+            cached = cls._loaded_workflow_instances.get(str(instance_id))
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+        return cls._loaded_workflows.get(cache_key)
 
     @classmethod
     def _source_label(cls, **kwargs) -> str:
@@ -186,6 +275,8 @@ class BaseSubworkflow(io.ComfyNode):
             reload_each_execution,
             sorted(k for k in kwargs if k.startswith("swf_in_")),
         )
+        cache_key = cls._source_cache_key(**kwargs)
+        cls._check_and_record_recursion(cls.hidden.dynprompt, cls.hidden.unique_id, cache_key)
         data = cls._get_workflow_data(
             reload_each_execution,
             instance_id=cls.hidden.unique_id,
@@ -253,6 +344,32 @@ class Subworkflow(BaseSubworkflow):
     @classmethod
     def _source_cache_key(cls, workflow: str, **kwargs) -> str:
         return f"file:{workflow}"
+
+    @classmethod
+    def _compute_fingerprint(cls, workflow: str = "", reload_each_execution: bool = True, **kwargs):
+        if not workflow:
+            return float("NaN")
+        try:
+            digest = get_workflow_file_fingerprint(workflow)
+        except (FileNotFoundError, ValueError, OSError):
+            return float("NaN")
+
+        hidden = getattr(cls, "hidden", None)
+        instance_id = getattr(hidden, "unique_id", None) if hidden is not None else None
+        cache_key = cls._source_cache_key(workflow=workflow)
+
+        if not reload_each_execution:
+            cached = cls._get_cached_workflow_data(cache_key, instance_id=instance_id)
+            if cached is None:
+                # First run for keep-loaded instance must execute to populate cache
+                # and evaluate whether active control-after-generate widgets exist.
+                return float("NaN")
+            if workflow_has_active_control_after_generate(cached):
+                return float("NaN")
+            content_fp = get_workflow_data_fingerprint(cached)
+            return f"file:{workflow}:cached:{content_fp}:{cls._override_fingerprint_part(kwargs)}"
+
+        return f"file:{workflow}:sha256:{digest}:reload:1:{cls._override_fingerprint_part(kwargs)}"
 
     @classmethod
     def _load_source(cls, workflow: str, **kwargs) -> dict:
@@ -323,6 +440,26 @@ class SubworkflowFromURL(BaseSubworkflow):
         return f"url:{url.strip()}:verify_ssl:{bool(verify_ssl)}"
 
     @classmethod
+    def _compute_fingerprint(
+        cls,
+        url: str = "",
+        verify_ssl: bool = True,
+        reload_each_execution: bool = True,
+        **kwargs,
+    ):
+        if not url or reload_each_execution:
+            # Remote URLs can change at any time when reload_each_execution is enabled.
+            return float("NaN")
+        hidden = getattr(cls, "hidden", None)
+        instance_id = getattr(hidden, "unique_id", None) if hidden is not None else None
+        cache_key = cls._source_cache_key(url=url, verify_ssl=verify_ssl)
+        cached = cls._get_cached_workflow_data(cache_key, instance_id=instance_id)
+        if cached is None or workflow_has_active_control_after_generate(cached):
+            return float("NaN")
+        content_fp = get_workflow_data_fingerprint(cached)
+        return f"{cache_key}:cached:{content_fp}:{cls._override_fingerprint_part(kwargs)}"
+
+    @classmethod
     def _load_source(cls, url: str, verify_ssl: bool = True, **kwargs) -> dict:
         log.debug(
             "[Subworkflow] SubworkflowFromURL _load_source url=%r verify_ssl=%s kwargs_keys=%s",
@@ -388,12 +525,68 @@ class SubworkflowModifierSource(BaseSubworkflow):
         return str(target_subworkflow or "").split(" | ", 1)[0].strip()
 
     @classmethod
-    def _resolve_target(cls, target_subworkflow: str):
+    def _resolve_dynprompt_literal(cls, dynprompt, value, param_name: str, target_id: str, _seen: set | None = None):
+        """
+        If a target Subworkflow parameter is wired to a constant primitive node
+        in dynprompt (e.g. PrimitiveString, PrimitiveBoolean, or a passthrough
+        SWF_SubworkflowInput literal), resolve its static value; otherwise raise
+        a clear error explaining why it cannot be statically inspected.
+        """
+        if not (
+            isinstance(value, list)
+            and len(value) == 2
+            and isinstance(value[0], (str, int))
+            and isinstance(value[1], (int, float))
+        ):
+            return value
+
+        src_id = str(value[0])
+        if _seen is None:
+            _seen = set()
+        if src_id in _seen:
+            raise ValueError(
+                f"Cyclic link while resolving {param_name!r} on Subworkflow node {target_id!r}."
+            )
+        _seen.add(src_id)
+
+        if dynprompt is None or not dynprompt.has_node(src_id):
+            raise ValueError(
+                f"Selected Subworkflow node {target_id!r} has {param_name!r} linked to "
+                f"missing node {src_id!r}."
+            )
+
+        src_node = dynprompt.get_node(src_id)
+        src_ct = src_node.get("class_type", "")
+        src_inputs = src_node.get("inputs") or {}
+        if src_ct in {
+            "PrimitiveString",
+            "PrimitiveStringMultiline",
+            "PrimitiveBoolean",
+            "PrimitiveInt",
+            "PrimitiveFloat",
+            "PrimitiveNode",
+            "SWF_SubworkflowInput",
+            "SWF_SubworkflowOutput",
+        } and "value" in src_inputs:
+            return cls._resolve_dynprompt_literal(
+                dynprompt, src_inputs["value"], param_name, target_id, _seen
+            )
+
+        raise ValueError(
+            f"Selected Subworkflow node {target_id!r} has {param_name!r} dynamically linked "
+            f"to {src_ct or 'unknown node'} ({src_id!r}); Subworkflow Modifier Source requires "
+            "a literal or constant primitive value for target settings."
+        )
+
+    @classmethod
+    def _resolve_target(cls, target_subworkflow: str, dynprompt=None):
         target_id = cls._target_node_id(target_subworkflow)
         if not target_id:
             raise ValueError("No Subworkflow node selected.")
 
-        dynprompt = cls.hidden.dynprompt
+        if dynprompt is None:
+            hidden = getattr(cls, "hidden", None)
+            dynprompt = getattr(hidden, "dynprompt", None) if hidden is not None else None
         if dynprompt is None or not dynprompt.has_node(target_id):
             raise ValueError(
                 f"Selected Subworkflow node {target_id!r} is not present in the queued workflow."
@@ -403,7 +596,9 @@ class SubworkflowModifierSource(BaseSubworkflow):
         inputs = target.get("inputs") or {}
         class_type = target.get("class_type")
         if class_type == "SWF_Subworkflow":
-            workflow = inputs.get("workflow")
+            workflow = cls._resolve_dynprompt_literal(
+                dynprompt, inputs.get("workflow"), "workflow", target_id
+            )
             if not isinstance(workflow, str) or not workflow:
                 raise ValueError(
                     f"Selected Subworkflow node {target_id!r} has no workflow selected."
@@ -411,8 +606,12 @@ class SubworkflowModifierSource(BaseSubworkflow):
             source_class = Subworkflow
             source_kwargs = {"workflow": workflow}
         elif class_type == "SWF_SubworkflowFromURL":
-            url = inputs.get("url")
-            verify_ssl = inputs.get("verify_ssl", True)
+            url = cls._resolve_dynprompt_literal(
+                dynprompt, inputs.get("url"), "url", target_id
+            )
+            verify_ssl = cls._resolve_dynprompt_literal(
+                dynprompt, inputs.get("verify_ssl", True), "verify_ssl", target_id
+            )
             if not isinstance(url, str) or not url:
                 raise ValueError(
                     f"Selected Subworkflow node {target_id!r} has no workflow URL."
@@ -428,12 +627,45 @@ class SubworkflowModifierSource(BaseSubworkflow):
                 f"Selected node {target_id!r} is not a Subworkflow node."
             )
 
-        reload_each_execution = inputs.get("reload_each_execution", True)
+        reload_each_execution = cls._resolve_dynprompt_literal(
+            dynprompt, inputs.get("reload_each_execution", True), "reload_each_execution", target_id
+        )
         if not isinstance(reload_each_execution, bool):
             raise ValueError(
                 f"Selected Subworkflow node {target_id!r} has an invalid at-execution setting."
             )
         return target_id, source_class, source_kwargs, reload_each_execution
+
+    @classmethod
+    def _compute_fingerprint(cls, target_subworkflow: str = "", **kwargs):
+        hidden = getattr(cls, "hidden", None)
+        dynprompt = getattr(hidden, "dynprompt", None) if hidden is not None else None
+        if dynprompt is None or not target_subworkflow:
+            return float("NaN")
+        try:
+            target_id, source_class, source_kwargs, reload_each_execution = cls._resolve_target(
+                target_subworkflow, dynprompt=dynprompt
+            )
+        except ValueError:
+            return float("NaN")
+        cache_key = source_class._source_cache_key(**source_kwargs)
+        if source_class is Subworkflow:
+            try:
+                digest = get_workflow_file_fingerprint(source_kwargs["workflow"])
+            except (FileNotFoundError, ValueError, OSError):
+                return float("NaN")
+            if not reload_each_execution:
+                cached = source_class._get_cached_workflow_data(cache_key, instance_id=target_id)
+                if cached is None or workflow_has_active_control_after_generate(cached):
+                    return float("NaN")
+                return f"mod:{target_id}:cached:{get_workflow_data_fingerprint(cached)}"
+            return f"mod:{target_id}:sha256:{digest}"
+        if source_class is SubworkflowFromURL and not reload_each_execution:
+            cached = source_class._get_cached_workflow_data(cache_key, instance_id=target_id)
+            if cached is None or workflow_has_active_control_after_generate(cached):
+                return float("NaN")
+            return f"mod:{target_id}:cached:{get_workflow_data_fingerprint(cached)}"
+        return float("NaN")
 
     @classmethod
     def execute(cls, target_subworkflow: str, **kwargs):

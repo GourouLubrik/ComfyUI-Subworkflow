@@ -25,6 +25,21 @@ def _has_linked_value_input(prompt, unique_id):
     return _is_link(inputs.get("value"))
 
 
+def _slot_order_input():
+    return io.Int.Input(
+        "order",
+        default=0,
+        min=-999999,
+        max=999999,
+        optional=True,
+        control_after_generate=False,
+        tooltip=(
+            "Controls the display order of this slot on the outer Subworkflow node "
+            "(ascending; ties fall back to node ID)."
+        ),
+    )
+
+
 class SubworkflowInput(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -40,6 +55,7 @@ class SubworkflowInput(io.ComfyNode):
             inputs=[
                 io.MatchType.Input("value", template=tpl, optional=True),
                 io.String.Input("slot_name", default="input"),
+                _slot_order_input(),
             ],
             hidden=[
                 io.Hidden.prompt,
@@ -51,7 +67,7 @@ class SubworkflowInput(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, value=None, slot_name="input"):
+    def execute(cls, value=None, slot_name="input", order=0):
         if not _has_linked_value_input(cls.hidden.prompt, cls.hidden.unique_id):
             raise ValueError(
                 "Subworkflow Input must have its value input linked when executed directly. "
@@ -75,6 +91,7 @@ class SubworkflowOutput(io.ComfyNode):
             inputs=[
                 io.MatchType.Input("value", template=tpl),
                 io.String.Input("slot_name", default="output"),
+                _slot_order_input(),
             ],
             outputs=[
                 io.MatchType.Output(template=tpl, display_name="value"),
@@ -82,7 +99,7 @@ class SubworkflowOutput(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, value, slot_name="output"):
+    def execute(cls, value, slot_name="output", order=0):
         return io.NodeOutput(value)
 
 
@@ -102,6 +119,7 @@ class SubworkflowModifier(io.ComfyNode):
             inputs=[
                 io.MatchType.Input("value", template=tpl, optional=True),
                 io.String.Input("slot_name", default="modifier"),
+                _slot_order_input(),
             ],
             hidden=[
                 io.Hidden.prompt,
@@ -113,7 +131,7 @@ class SubworkflowModifier(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, value=None, slot_name="modifier"):
+    def execute(cls, value=None, slot_name="modifier", order=0):
         if not _has_linked_value_input(cls.hidden.prompt, cls.hidden.unique_id):
             raise ValueError(
                 "Subworkflow Modifier must have its value input linked when executed directly. "

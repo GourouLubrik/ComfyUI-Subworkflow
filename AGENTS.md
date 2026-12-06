@@ -38,12 +38,14 @@ JavaScript should stay scoped to ComfyUI extension behavior in `js/subworkflow.j
 - Preserve support for UI-format workflows, API-format workflows, UI subgraphs, UUID node types resolved through `properties["Node name for S&R"]`, list and object link shapes, list/dictionary `widgets_values`, and `widgets_values_named`.
 - Preserve ComfyUI V3 inner-node widget resolution in `workflow_utils.py`: `COMFY_DYNAMICCOMBO_V3` recursive dotted sub-inputs (e.g., `TextGenerate`), `COMFY_AUTOGROW_V3`, widget-backed `MultiType` inputs, socketless V3 widgets, `GET_SCHEMA()` fallback, and nested/combo `control_after_generate` mutations.
 - Preserve ComfyUI list output propagation: `build_expansion()` routes linked inner outputs through `SWF_SubworkflowOutputCollector` (`is_input_list=True`, `is_output_list=False`) and wraps direct literals in `[val]`, while outer subworkflow classes expose `_OUTPUT_IS_LIST = _UnboundedTrueSeq()` so `merge_result_data()` unpacks both list and scalar outputs without cross-slot flattening.
-- Match bypassed (`mode=4`) inner node sockets by compatible type before falling back to slot index in `_build_bypass_sources()`.
+- Skip muted (`mode=2`) inner nodes during discovery, validation, control-after-generate, and expansion; match bypassed (`mode=4`) sockets by compatible type first and support chained bypasses.
+- Support deterministic slot ordering via optional `order` inputs on boundary nodes, boundary nodes placed inside native/nested subgraphs (using composite `sg_id:node_id` IDs), per-slot `is_output_list` UI metadata (`LiteGraph.GRID_SHAPE`), and inline outer override widgets for `INT`, `FLOAT`, `STRING`, `BOOLEAN`, and `COMBO`.
+- Use SHA-256 content-hash caching in `fingerprint_inputs()` (falling back to `NaN` when active `control_after_generate` mutations or reload-from-URL require re-execution), enforce path-traversal containment on user workflow directories, and keep `server_routes.py` file I/O off the asyncio event loop via `asyncio.to_thread()`.
 - Keep type information on dynamic slots accurate where it is available. Runtime validation (`_validate_outer_runtime_inputs`) should raise clear errors for known concrete type mismatches (such as `VIDEO` and `STRING`) instead of letting confusing downstream errors surface.
 
 ## Testing Guidelines
 
-No automated test suite is present. For now, validate changes with syntax checks and a manual ComfyUI run using workflows that include `Subworkflow Input`, `Subworkflow Output`, and `Subworkflow`. When adding tests, place them under `tests/`, name files `test_*.py`, and focus on pure workflow parsing and graph expansion helpers before UI-dependent behavior.
+Run the automated unit test suite via `python3 -m unittest discover -s tests -v` (covering `test_workflow_node.py`, `test_workflow_utils.py`, `test_slice1.py`, and `test_slice2.py`) alongside `py_compile` checks and a manual ComfyUI run. Keep new tests under `tests/test_*.py` and restore mocked `sys.modules` in `tearDownClass`.
 
 ## Commit & Pull Request Guidelines
 

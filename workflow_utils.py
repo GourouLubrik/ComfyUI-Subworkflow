@@ -2,6 +2,7 @@
 Utilities for loading and processing ComfyUI workflows.
 Supports both UI format (saved normally via Ctrl+S) and API format.
 """
+import hashlib
 import json
 import logging
 import os
@@ -45,13 +46,58 @@ _WIDGET_OPT_KEYS = {
 }
 
 
-def _workflows_dir() -> str:
+def _user_base_dir() -> str:
     import folder_paths
-    return os.path.join(folder_paths.base_path, "user", "default", "workflows")
+
+    get_user_dir = getattr(folder_paths, "get_user_directory", None)
+    if callable(get_user_dir):
+        try:
+            user_dir = get_user_dir()
+            if user_dir:
+                return user_dir
+        except Exception:
+            pass
+    return os.path.join(folder_paths.base_path, "user")
 
 
-def list_workflow_files() -> list[str]:
-    d = _workflows_dir()
+def _workflows_dir(user_id: str | None = None) -> str:
+    user_root = os.path.realpath(_user_base_dir())
+    effective_user = (user_id or "default").strip() or "default"
+    if (
+        "\x00" in effective_user
+        or os.path.sep in effective_user
+        or (os.path.altsep and os.path.altsep in effective_user)
+        or effective_user in {".", ".."}
+    ):
+        raise ValueError(f"Invalid ComfyUI user_id: {user_id!r}")
+    user_dir = os.path.realpath(os.path.join(user_root, effective_user))
+    if os.path.commonpath([user_root, user_dir]) != user_root:
+        raise ValueError(f"Invalid ComfyUI user_id: {user_id!r}")
+    return os.path.join(user_dir, "workflows")
+
+
+def resolve_workflow_file_path(filename: str, user_id: str | None = None) -> str:
+    """
+    Resolve a workflow filename strictly inside the user's workflows directory,
+    blocking path traversal (e.g. '..' segments or absolute paths).
+    """
+    if not isinstance(filename, str) or not filename.strip() or "\x00" in filename:
+        raise ValueError("Invalid workflow filename.")
+    if os.path.isabs(filename):
+        raise ValueError(f"Workflow path must be relative: {filename!r}")
+    workflows_root = os.path.realpath(_workflows_dir(user_id))
+    candidate = os.path.realpath(os.path.join(workflows_root, filename))
+    try:
+        inside = os.path.commonpath([workflows_root, candidate]) == workflows_root
+    except ValueError:
+        inside = False
+    if not inside or candidate == workflows_root:
+        raise ValueError(f"Workflow path escapes workflows directory: {filename!r}")
+    return candidate
+
+
+def list_workflow_files(user_id: str | None = None) -> list[str]:
+    d = _workflows_dir(user_id)
     files = []
     if os.path.isdir(d):
         for root, _, fnames in os.walk(d):
@@ -64,8 +110,24 @@ def list_workflow_files() -> list[str]:
     return result
 
 
-def load_workflow_file(filename: str) -> dict:
-    path = os.path.join(_workflows_dir(), filename)
+def get_workflow_file_fingerprint(filename: str, user_id: str | None = None) -> str:
+    """Return a SHA-256 hex digest of a workflow file's raw contents."""
+    path = resolve_workflow_file_path(filename, user_id=user_id)
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def get_workflow_data_fingerprint(data: dict) -> str:
+    """Return a deterministic SHA-256 hex digest of a parsed workflow dict."""
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def load_workflow_file(filename: str, user_id: str | None = None) -> dict:
+    path = resolve_workflow_file_path(filename, user_id=user_id)
     log.debug("[Subworkflow] loading workflow file %r", filename)
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
@@ -167,11 +229,37 @@ def is_ui_format(data: dict) -> bool:
     return "nodes" in data
 
 
+_LITEGRAPH_GRID_SHAPE = 6
+_SUBWORKFLOW_WRAPPER_TYPES = {
+    "SWF_Subworkflow",
+    "SWF_SubworkflowFromURL",
+    "SWF_SubworkflowModifierSource",
+    "SWF_SubworkflowModifierSourceFromURL",
+}
+_BOUNDARY_NODE_TYPES = {
+    SWF_SUBWORKFLOW_INPUT,
+    SWF_SUBWORKFLOW_OUTPUT,
+    SWF_SUBWORKFLOW_MODIFIER,
+}
+
+
 def _sort_key(node_id: str):
+    parts = str(node_id).split(":")
+    key = []
+    for part in parts:
+        try:
+            key.append((0, int(part)))
+        except (ValueError, TypeError):
+            key.append((1, part))
+    return tuple(key)
+
+
+def _slot_sort_key(item: dict, id_key: str = "node_id"):
     try:
-        return (0, int(node_id))
-    except (ValueError, TypeError):
-        return (1, node_id)
+        order = int(item.get("order", 0))
+    except (TypeError, ValueError):
+        order = 0
+    return (order, _sort_key(item[id_key]))
 
 
 # ---------------------------------------------------------------------------
@@ -213,9 +301,11 @@ def _copy_slot_info(slot: dict) -> dict:
         "node_id": slot["node_id"],
         "slot_name": slot["slot_name"],
         "type": slot.get("type") or "*",
+        "order": int(slot.get("order", 0)),
     }
-    if "default" in slot:
-        result["default"] = slot["default"]
+    for optional_key in ("default", "options", "multiline", "min", "max", "step", "is_output_list"):
+        if optional_key in slot:
+            result[optional_key] = slot[optional_key]
     return result
 
 
@@ -227,16 +317,19 @@ def _analyze_workflow_io(
     modifiers_by_output_node: dict[str, dict] = {}
 
     for item in explicit_modifiers:
-        modifiers_by_output_node[item["output_node_id"]] = {
+        mod_entry = {
             "slot_name": item["slot_name"],
             "type": item.get("type") or "*",
+            "order": int(item.get("order", 0)),
             "input_node_id": item["input_node_id"],
             "output_node_id": item["output_node_id"],
+            "is_output_list": bool(item.get("is_output_list", False)),
         }
+        modifiers_by_output_node[item["output_node_id"]] = mod_entry
 
     modifiers = sorted(
         modifiers_by_output_node.values(),
-        key=lambda item: (_sort_key(item["output_node_id"]), item["slot_name"]),
+        key=lambda item: (_slot_sort_key(item, "output_node_id"), item["slot_name"]),
     )
     modifier_output_ids = {item["output_node_id"] for item in modifiers}
 
@@ -256,115 +349,160 @@ def _analyze_workflow_io(
     }
 
 
-def _extract_ui_input_default(
-    node_id: str,
-    nodes_by_id: dict,
-    link_map: dict,
-    value_sources: dict,
-    slot_type: str,
-):
-    """
-    Try to extract a literal default value for a SubworkflowInput node from its
-    fallback connection when that connection resolves to a UI widget-value node.
-    Returns None if no literal default can be determined.
-    """
-    node = nodes_by_id.get(str(node_id))
-    if not node:
-        return None
-    value_link = None
-    for inp in node.get("inputs") or []:
-        if inp.get("name") == "value" and inp.get("link") is not None:
-            value_link = inp["link"]
-            break
-    if value_link is None:
-        return None
-    src = link_map.get(str(value_link))
-    if src is None:
-        return None
-    src_node_id, src_slot = str(src[0]), int(src[1])
-    if src_node_id not in value_sources:
-        return None
-    raw = value_sources[src_node_id].get(src_slot)
+_CORE_PRIMITIVE_NODE_TYPES = {
+    "PrimitiveInt",
+    "PrimitiveFloat",
+    "PrimitiveString",
+    "PrimitiveStringMultiline",
+    "PrimitiveBoolean",
+    "PrimitiveNode",
+}
+
+
+def _coerce_primitive_default(raw, slot_type: str):
     if raw is None:
         return None
     if slot_type == "INT":
+        if isinstance(raw, bool):
+            return None
         try:
             return int(raw)
         except (TypeError, ValueError):
             return None
     if slot_type == "FLOAT":
+        if isinstance(raw, bool):
+            return None
         try:
             return float(raw)
         except (TypeError, ValueError):
             return None
+    if slot_type == "BOOLEAN":
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in {"true", "1", "yes", "on"}:
+                return True
+            if low in {"false", "0", "no", "off"}:
+                return False
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        return None
+    if slot_type == "STRING":
+        return str(raw)
+    if slot_type == "COMBO":
+        return raw
     return None
 
 
-def _discover_workflow_io_ui(data: dict) -> tuple[list[dict], list[dict], list[dict]]:
-    nodes_list = data.get("nodes", [])
-    subgraph_defs = _build_subgraph_defs(data)
-    parsed_links = [_parse_link(lnk) for lnk in data.get("links", [])]
-    link_map = {lid: (src, ss) for lid, src, ss, _, _ in parsed_links}
-    value_sources = _build_widget_value_sources(nodes_list, subgraph_defs)
-    nodes_by_id = {str(node.get("id")): node for node in nodes_list}
+def _extract_core_primitive_node_value(node: dict):
+    """
+    Extract a literal widget value from a backend ComfyUI primitive node
+    (e.g. PrimitiveInt, PrimitiveFloat, PrimitiveString, PrimitiveBoolean)
+    when it has no linked inputs.
+    """
+    if _is_muted_node(node) or _is_bypassed_node(node):
+        return None
+    if _node_has_linked_inputs(node):
+        return None
+    class_type = _node_class_type(node)
+    if not class_type:
+        return None
+    if class_type not in _CORE_PRIMITIVE_NODE_TYPES and not class_type.startswith("Primitive"):
+        return None
+    outputs = node.get("outputs") or []
+    if outputs and len(outputs) != 1:
+        return None
 
-    inputs, outputs, modifiers = [], [], []
-    for node in nodes_list:
-        ntype = _node_class_type(node)
-        nid = str(node.get("id"))
-        if ntype == SWF_SUBWORKFLOW_INPUT:
-            slot_name = _boundary_slot_name(node, nid)
-            slot_type = _boundary_output_type(node)
-            default = _extract_ui_input_default(nid, nodes_by_id, link_map, value_sources, slot_type)
-            log.debug(
-                "[Subworkflow] found UI input boundary node=%s slot=%r type=%s default=%r",
-                nid,
-                slot_name,
-                slot_type,
-                default,
-            )
-            inputs.append({"node_id": nid, "slot_name": slot_name, "type": slot_type, "default": default})
-        elif ntype == SWF_SUBWORKFLOW_MODIFIER:
-            slot_name = _boundary_slot_name(node, nid)
-            slot_type = _boundary_output_type(node) or _boundary_value_input_type(node)
-            log.debug(
-                "[Subworkflow] found UI modifier boundary node=%s slot=%r type=%s",
-                nid,
-                slot_name,
-                slot_type,
-            )
-            modifier_info = {"node_id": nid, "slot_name": slot_name, "type": slot_type}
-            inputs.append(modifier_info)
-            outputs.append(modifier_info)
-            modifiers.append({
-                "slot_name": slot_name,
-                "type": slot_type,
-                "input_node_id": nid,
-                "output_node_id": nid,
-            })
-        elif ntype == SWF_SUBWORKFLOW_OUTPUT:
-            slot_name = _boundary_slot_name(node, nid)
-            slot_type = _boundary_output_type(node) or _boundary_value_input_type(node)
-            log.debug(
-                "[Subworkflow] found UI output boundary node=%s slot=%r type=%s",
-                nid,
-                slot_name,
-                slot_type,
-            )
-            outputs.append({"node_id": nid, "slot_name": slot_name, "type": slot_type})
-    inputs.sort(key=lambda x: _sort_key(x["node_id"]))
-    outputs.sort(key=lambda x: _sort_key(x["node_id"]))
-    modifiers.sort(key=lambda x: (_sort_key(x["output_node_id"]), x["slot_name"]))
-    return inputs, outputs, modifiers
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and named:
+        if "value" in named:
+            return named["value"]
+        if len(named) == 1:
+            return next(iter(named.values()))
+
+    widgets_values = node.get("widgets_values")
+    if isinstance(widgets_values, dict):
+        if "value" in widgets_values:
+            return widgets_values["value"]
+        if len(widgets_values) == 1:
+            return next(iter(widgets_values.values()))
+        return None
+    if isinstance(widgets_values, list) and widgets_values:
+        resolved = _get_widget_values(
+            class_type,
+            set(),
+            widgets_values,
+            node.get("inputs") or [],
+            widgets_values_named=named,
+        )
+        if "value" in resolved:
+            return resolved["value"]
+        if len(resolved) == 1:
+            return next(iter(resolved.values()))
+        return widgets_values[0]
+    return None
 
 
 def _boundary_slot_name(node: dict, fallback: str) -> str:
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and named.get("slot_name"):
+        return str(named["slot_name"])
     widgets = node.get("widgets_values") or []
     if isinstance(widgets, list) and widgets:
-        return widgets[0]
+        return str(widgets[0])
     if isinstance(widgets, dict):
-        return widgets.get("slot_name") or widgets.get("value") or fallback
+        return str(widgets.get("slot_name") or widgets.get("value") or fallback)
     return fallback
+
+
+def _boundary_slot_order(node: dict) -> int:
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and "order" in named:
+        try:
+            if not isinstance(named["order"], bool):
+                return int(named["order"])
+        except (TypeError, ValueError):
+            pass
+
+    widgets = node.get("widgets_values")
+    if isinstance(widgets, dict) and "order" in widgets:
+        try:
+            if not isinstance(widgets["order"], bool):
+                return int(widgets["order"])
+        except (TypeError, ValueError):
+            pass
+
+    if isinstance(widgets, list):
+        # Check saved input widget metadata first when present
+        w_idx = 0
+        for inp in node.get("inputs") or []:
+            w = inp.get("widget")
+            if not isinstance(w, dict) or not w.get("name"):
+                continue
+            wname = inp.get("name") or w.get("name")
+            if w_idx >= len(widgets):
+                break
+            if wname == "order":
+                val = widgets[w_idx]
+                if not isinstance(val, bool):
+                    try:
+                        return int(val)
+                    except (TypeError, ValueError):
+                        return 0
+                return 0
+            in_type = _widget_input_type(inp)
+            has_ctrl = _looks_like_control_after_generate(in_type, widgets, w_idx)
+            w_idx += 2 if has_ctrl else 1
+
+        # Positional fallback for [slot_name, order]
+        if len(widgets) >= 2:
+            raw_order = widgets[1]
+            if not isinstance(raw_order, bool) and isinstance(raw_order, (int, float)):
+                return int(raw_order)
+            if isinstance(raw_order, str) and raw_order.strip().lstrip("+-").isdigit():
+                return int(raw_order.strip())
+    return 0
 
 
 def _boundary_output_type(node: dict) -> str:
@@ -381,42 +519,831 @@ def _boundary_value_input_type(node: dict) -> str:
     return "*"
 
 
+def _is_api_link(value) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], (str, int))
+        and isinstance(value[1], (int, float))
+    )
+
+
+def _normalize_inferred_type(raw_type) -> str | None:
+    if isinstance(raw_type, list):
+        return "COMBO"
+    if isinstance(raw_type, str) and raw_type and raw_type != "*":
+        return raw_type
+    return None
+
+
+def _lookup_node_input_spec(class_type: str, input_name: str) -> tuple[str | None, dict]:
+    """
+    Return `(normalized_type, opts)` for an input on a registered node class,
+    supporting V1 inputs, legacy list-based combos, V3 schemas, DynamicCombo
+    dotted sub-inputs, and Autogrow slots.
+    """
+    try:
+        import nodes as _comfy_nodes
+    except Exception:
+        return None, {}
+    cls = _comfy_nodes.NODE_CLASS_MAPPINGS.get(class_type)
+    if cls is None:
+        return None, {}
+    input_types = _get_node_input_types(cls)
+    if not input_types:
+        return None, {}
+
+    def _normalize_spec(in_type, opts: dict) -> tuple[str | None, dict]:
+        merged_opts = dict(opts) if isinstance(opts, dict) else {}
+        if isinstance(in_type, list):
+            merged_opts.setdefault("options", list(in_type))
+            return "COMBO", merged_opts
+        return _normalize_inferred_type(in_type), merged_opts
+
+    def _find_in(container: dict, target_name: str):
+        for cat in ("required", "optional"):
+            cat_map = container.get(cat)
+            if not isinstance(cat_map, dict):
+                continue
+            if target_name in cat_map:
+                unpacked = _unpack_type_def(cat_map[target_name])
+                if unpacked is not None:
+                    return _normalize_spec(unpacked[0], unpacked[1])
+            if "." in target_name:
+                head, tail = target_name.split(".", 1)
+                if head in cat_map:
+                    unpacked = _unpack_type_def(cat_map[head])
+                    if unpacked is not None:
+                        in_type, opts = unpacked
+                        if in_type == _V3_AUTOGROW_TYPE:
+                            tmpl = _autogrow_template_type_def(opts)
+                            if tmpl is not None:
+                                return _normalize_spec(tmpl[0], tmpl[1])
+                        elif in_type == _V3_DYNAMIC_COMBO_TYPE:
+                            for opt in opts.get("options") or []:
+                                found_t, found_opts = _find_in(_dynamic_combo_option_inputs(opt), tail)
+                                if found_t or found_opts:
+                                    return found_t, found_opts
+        return None, {}
+
+    return _find_in(input_types, input_name)
+
+
+def _lookup_node_input_type(class_type: str, input_name: str) -> str | None:
+    inferred, _ = _lookup_node_input_spec(class_type, input_name)
+    return inferred
+
+
+def _lookup_node_output_type(class_type: str, slot_index: int) -> str | None:
+    try:
+        import nodes as _comfy_nodes
+    except Exception:
+        return None
+    cls = _comfy_nodes.NODE_CLASS_MAPPINGS.get(class_type)
+    if cls is None:
+        return None
+
+    ret_types = getattr(cls, "RETURN_TYPES", None)
+    if isinstance(ret_types, (list, tuple)) and 0 <= slot_index < len(ret_types):
+        found = _normalize_inferred_type(ret_types[slot_index])
+        if found:
+            return found
+
+    get_schema = getattr(cls, "GET_SCHEMA", None)
+    if callable(get_schema):
+        try:
+            schema = get_schema()
+            outputs = getattr(schema, "outputs", None)
+            if isinstance(outputs, (list, tuple)) and 0 <= slot_index < len(outputs):
+                out_spec = outputs[slot_index]
+                io_type = getattr(out_spec, "io_type", None) or (
+                    out_spec.as_dict().get("type") if hasattr(out_spec, "as_dict") else None
+                )
+                return _normalize_inferred_type(io_type)
+        except Exception:
+            pass
+    return None
+
+
+def _lookup_node_output_is_list(class_type: str, slot_index: int) -> bool | None:
+    """
+    Determine whether `class_type`'s output `slot_index` is declared as a
+    ComfyUI list output (`OUTPUT_IS_LIST[slot]` or V3 `is_output_list`).
+
+    Returns None when unknown (including for dynamic SWF_Subworkflow wrappers
+    whose _OUTPUT_IS_LIST is an unbounded unpacking sequence).
+    """
+    if not class_type or class_type in _SUBWORKFLOW_WRAPPER_TYPES:
+        return None
+    try:
+        import nodes as _comfy_nodes
+    except Exception:
+        return None
+    cls = _comfy_nodes.NODE_CLASS_MAPPINGS.get(class_type)
+    if cls is None:
+        return None
+
+    out_is_list = getattr(cls, "OUTPUT_IS_LIST", None)
+    if isinstance(out_is_list, (list, tuple)) and 0 <= slot_index < len(out_is_list):
+        return bool(out_is_list[slot_index])
+
+    get_schema = getattr(cls, "GET_SCHEMA", None)
+    if callable(get_schema):
+        try:
+            schema = get_schema()
+            outputs = getattr(schema, "outputs", None)
+            if isinstance(outputs, (list, tuple)) and 0 <= slot_index < len(outputs):
+                out_spec = outputs[slot_index]
+                is_list = getattr(out_spec, "is_output_list", None)
+                if is_list is not None:
+                    return bool(is_list)
+                if hasattr(out_spec, "as_dict"):
+                    d = out_spec.as_dict()
+                    if "is_output_list" in d:
+                        return bool(d["is_output_list"])
+        except Exception:
+            pass
+    return None
+
+
+def _apply_widget_meta_from_spec(slot_info: dict, spec_type: str | None, spec_opts: dict):
+    """
+    Enrich a SubworkflowInput slot dict with UI widget metadata (`options`,
+    `multiline`, `min`, `max`, `step`, and fallback `default`) inferred from
+    downstream node input schemas.
+    """
+    slot_type = slot_info.get("type") or "*"
+    if slot_type == "*" and spec_type:
+        slot_info["type"] = spec_type
+        slot_type = spec_type
+
+    if not isinstance(spec_opts, dict):
+        return
+
+    if slot_type == "COMBO" or (spec_type == "COMBO" and slot_type in ("*", "COMBO")):
+        options = spec_opts.get("options")
+        if isinstance(options, (list, tuple)) and options and "options" not in slot_info:
+            slot_info["options"] = list(options)
+        if slot_info.get("default") is None and "default" in spec_opts:
+            slot_info["default"] = spec_opts["default"]
+        elif slot_info.get("default") is None and slot_info.get("options"):
+            slot_info["default"] = slot_info["options"][0]
+    elif slot_type == "STRING":
+        if spec_opts.get("multiline"):
+            slot_info["multiline"] = True
+        if slot_info.get("default") is None and "default" in spec_opts:
+            coerced = _coerce_primitive_default(spec_opts["default"], "STRING")
+            if coerced is not None:
+                slot_info["default"] = coerced
+    elif slot_type == "BOOLEAN":
+        if slot_info.get("default") is None and "default" in spec_opts:
+            coerced = _coerce_primitive_default(spec_opts["default"], "BOOLEAN")
+            if coerced is not None:
+                slot_info["default"] = coerced
+    elif slot_type in ("INT", "FLOAT"):
+        for num_key in ("min", "max", "step"):
+            if num_key in spec_opts and num_key not in slot_info:
+                val = spec_opts[num_key]
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    slot_info[num_key] = val
+        if slot_info.get("default") is None and "default" in spec_opts:
+            coerced = _coerce_primitive_default(spec_opts["default"], slot_type)
+            if coerced is not None:
+                slot_info["default"] = coerced
+
+
+def _build_ui_scope(
+    nodes_list: list[dict],
+    links_list: list,
+    subgraph_defs: dict,
+    *,
+    prefix: str = "",
+    input_node_id: str | None = None,
+    parent_scope: dict | None = None,
+    outer_node: dict | None = None,
+) -> dict:
+    parsed_links = [_parse_link(lnk) for lnk in links_list]
+    link_map = {lid: (src, ss) for lid, src, ss, _, _ in parsed_links}
+    outgoing: dict[tuple[str, int], list[tuple[str, int, str]]] = {}
+    for lid, src, ss, dst, ds in parsed_links:
+        outgoing.setdefault((src, ss), []).append((dst, ds, lid))
+    return {
+        "nodes_list": nodes_list,
+        "nodes_by_id": {str(node.get("id")): node for node in nodes_list},
+        "parsed_links": parsed_links,
+        "link_map": link_map,
+        "outgoing": outgoing,
+        "bypass_sources": _build_bypass_sources(nodes_list, link_map),
+        "value_sources": _build_widget_value_sources(nodes_list, subgraph_defs),
+        "subgraph_defs": subgraph_defs,
+        "prefix": prefix,
+        "input_node_id": input_node_id,
+        "parent_scope": parent_scope,
+        "outer_node": outer_node,
+    }
+
+
+def _scope_parent_src_for_input_slot(scope: dict, slot_idx: int) -> tuple[dict, str, int] | None:
+    parent = scope.get("parent_scope")
+    outer_node = scope.get("outer_node")
+    if parent is None or outer_node is None:
+        return None
+    sg_def = scope["subgraph_defs"].get(_node_class_type(outer_node) or "")
+    if not isinstance(sg_def, dict):
+        return None
+    sg_inputs = sg_def.get("inputs") or []
+    if not (0 <= slot_idx < len(sg_inputs)):
+        return None
+    input_name = sg_inputs[slot_idx].get("name")
+    for outer_inp in outer_node.get("inputs") or []:
+        if outer_inp.get("name") == input_name and outer_inp.get("link") is not None:
+            src = parent["link_map"].get(str(outer_inp["link"]))
+            if src is not None:
+                return parent, str(src[0]), int(src[1])
+    return None
+
+
+def _extract_ui_input_default_and_fallback_node(
+    node_id: str,
+    scope: dict,
+    slot_type: str,
+) -> tuple[object, dict | None]:
+    """
+    Try to extract a literal default value for a SubworkflowInput node from its
+    fallback connection (following bypassed nodes and crossing subgraph input
+    boundaries if needed). Returns `(coerced_default, fallback_source_node)`.
+    """
+    node = scope["nodes_by_id"].get(str(node_id))
+    if not node:
+        return None, None
+    value_link = None
+    for inp in node.get("inputs") or []:
+        if inp.get("name") == "value" and inp.get("link") is not None:
+            value_link = inp["link"]
+            break
+    if value_link is None:
+        return None, None
+    src = scope["link_map"].get(str(value_link))
+    if src is None:
+        return None, None
+
+    cur_scope = scope
+    src_node_id, src_slot = str(src[0]), int(src[1])
+    seen: set[tuple[str, str, int]] = set()
+    while True:
+        key = (cur_scope["prefix"], src_node_id, src_slot)
+        if key in seen:
+            return None, None
+        seen.add(key)
+
+        if cur_scope["input_node_id"] is not None and src_node_id == cur_scope["input_node_id"]:
+            parent_hop = _scope_parent_src_for_input_slot(cur_scope, src_slot)
+            if parent_hop is None:
+                return None, None
+            cur_scope, src_node_id, src_slot = parent_hop
+            continue
+
+        if src_node_id in cur_scope["bypass_sources"]:
+            next_src = cur_scope["bypass_sources"][src_node_id].get(src_slot)
+            if next_src is None:
+                return None, None
+            src_node_id, src_slot = str(next_src[0]), int(next_src[1])
+            continue
+        break
+
+    src_node = cur_scope["nodes_by_id"].get(src_node_id)
+    if src_node and _is_muted_node(src_node):
+        return None, None
+
+    raw = None
+    if src_node_id in cur_scope["value_sources"]:
+        raw = cur_scope["value_sources"][src_node_id].get(src_slot)
+    elif src_node is not None:
+        raw = _extract_core_primitive_node_value(src_node)
+    return _coerce_primitive_default(raw, slot_type), src_node
+
+
+def _extract_ui_input_default(
+    node_id: str,
+    nodes_by_id: dict,
+    link_map: dict,
+    value_sources: dict,
+    slot_type: str,
+    bypass_sources: dict | None = None,
+):
+    """Backwards-compatible wrapper for extracting a UI input literal default."""
+    scope = {
+        "nodes_by_id": nodes_by_id,
+        "link_map": link_map,
+        "value_sources": value_sources,
+        "bypass_sources": bypass_sources or {},
+        "subgraph_defs": {},
+        "prefix": "",
+        "input_node_id": None,
+        "parent_scope": None,
+        "outer_node": None,
+    }
+    default_val, _ = _extract_ui_input_default_and_fallback_node(node_id, scope, slot_type)
+    return default_val
+
+
+def _collect_ui_downstream_input_specs(
+    node_id: str,
+    scope: dict,
+    _seen: set | None = None,
+) -> list[tuple[str | None, dict]]:
+    """
+    Inspect nodes directly fed by a UI SubworkflowInput's output slot (following
+    bypassed nodes and entering native subgraph instances) to recover concrete
+    types and widget options (`options`, `multiline`, `min`, `max`, `step`).
+    """
+    if _seen is None:
+        _seen = set()
+    key = (scope["prefix"], str(node_id))
+    if key in _seen:
+        return []
+    _seen.add(key)
+
+    specs: list[tuple[str | None, dict]] = []
+    for dst_id, dst_slot, _ in scope["outgoing"].get((str(node_id), 0), []):
+        dst_node = scope["nodes_by_id"].get(dst_id)
+        if not dst_node or _is_muted_node(dst_node):
+            continue
+        if _is_bypassed_node(dst_node):
+            specs.extend(_collect_ui_downstream_input_specs(dst_id, scope, _seen))
+            continue
+
+        dst_inputs = dst_node.get("inputs") or []
+        dst_input_def = dst_inputs[dst_slot] if 0 <= dst_slot < len(dst_inputs) else None
+        dst_input_name = dst_input_def.get("name") if isinstance(dst_input_def, dict) else None
+        ct = _node_class_type(dst_node)
+        if not ct:
+            continue
+
+        if ct in _BOUNDARY_NODE_TYPES:
+            continue
+
+        if ct in scope["subgraph_defs"] and dst_input_name:
+            sg_def = scope["subgraph_defs"][ct]
+            sg_inputs = sg_def.get("inputs") or []
+            sg_slot = next((i for i, item in enumerate(sg_inputs) if item.get("name") == dst_input_name), None)
+            if sg_slot is not None:
+                sg_input_node_id = str((sg_def.get("inputNode") or {}).get("id", -10))
+                child_prefix = f"{scope['prefix']}:{dst_id}" if scope["prefix"] else dst_id
+                child_scope = _build_ui_scope(
+                    sg_def.get("nodes") or [],
+                    sg_def.get("links") or [],
+                    scope["subgraph_defs"],
+                    prefix=child_prefix,
+                    input_node_id=sg_input_node_id,
+                    parent_scope=scope,
+                    outer_node=dst_node,
+                )
+                for inner_dst_id, inner_dst_slot, _ in child_scope["outgoing"].get((sg_input_node_id, sg_slot), []):
+                    inner_node = child_scope["nodes_by_id"].get(inner_dst_id)
+                    if not inner_node or _is_muted_node(inner_node):
+                        continue
+                    inner_inputs = inner_node.get("inputs") or []
+                    inner_inp = inner_inputs[inner_dst_slot] if 0 <= inner_dst_slot < len(inner_inputs) else None
+                    inner_name = inner_inp.get("name") if isinstance(inner_inp, dict) else None
+                    inner_ct = _node_class_type(inner_node)
+                    if inner_ct and inner_name:
+                        st, sopts = _lookup_node_input_spec(inner_ct, inner_name)
+                        if st or sopts:
+                            specs.append((st, sopts))
+            continue
+
+        if dst_input_name:
+            st, sopts = _lookup_node_input_spec(ct, dst_input_name)
+            if st or sopts:
+                specs.append((st, sopts))
+    return specs
+
+
+def _socket_has_grid_shape(socket_def: dict | None) -> bool:
+    return isinstance(socket_def, dict) and socket_def.get("shape") == _LITEGRAPH_GRID_SHAPE
+
+
+def _infer_ui_output_is_list(
+    boundary_node: dict,
+    scope: dict,
+    _seen: set | None = None,
+) -> bool:
+    """
+    Determine whether a UI SubworkflowOutput / SubworkflowModifier receives a
+    ComfyUI list (`is_output_list=True` / `OUTPUT_IS_LIST` / LiteGraph grid shape).
+    """
+    # Check saved LiteGraph socket shape directly on the boundary node first.
+    outputs = boundary_node.get("outputs") or []
+    if outputs and _socket_has_grid_shape(outputs[0]):
+        return True
+    value_link = None
+    for inp in boundary_node.get("inputs") or []:
+        if inp.get("name") == "value":
+            if _socket_has_grid_shape(inp):
+                return True
+            value_link = inp.get("link")
+            break
+    if value_link is None:
+        return False
+
+    src = scope["link_map"].get(str(value_link))
+    if src is None:
+        return False
+    return _trace_ui_source_is_list(str(src[0]), int(src[1]), scope, _seen)
+
+
+def _trace_ui_source_is_list(
+    src_node_id: str,
+    src_slot: int,
+    scope: dict,
+    _seen: set | None = None,
+) -> bool:
+    if _seen is None:
+        _seen = set()
+    key = (scope["prefix"], str(src_node_id), int(src_slot))
+    if key in _seen:
+        return False
+    _seen.add(key)
+
+    if scope["input_node_id"] is not None and str(src_node_id) == scope["input_node_id"]:
+        parent_hop = _scope_parent_src_for_input_slot(scope, int(src_slot))
+        if parent_hop is None:
+            return False
+        parent_scope, p_nid, p_slot = parent_hop
+        return _trace_ui_source_is_list(p_nid, p_slot, parent_scope, _seen)
+
+    if str(src_node_id) in scope["bypass_sources"]:
+        next_src = scope["bypass_sources"][str(src_node_id)].get(int(src_slot))
+        if next_src is None:
+            return False
+        return _trace_ui_source_is_list(str(next_src[0]), int(next_src[1]), scope, _seen)
+
+    src_node = scope["nodes_by_id"].get(str(src_node_id))
+    if not src_node or _is_muted_node(src_node):
+        return False
+
+    src_outputs = src_node.get("outputs") or []
+    if 0 <= src_slot < len(src_outputs) and _socket_has_grid_shape(src_outputs[src_slot]):
+        return True
+
+    ct = _node_class_type(src_node)
+    if not ct:
+        return False
+
+    if ct in _BOUNDARY_NODE_TYPES:
+        return _infer_ui_output_is_list(src_node, scope, _seen)
+
+    if ct in scope["subgraph_defs"]:
+        sg_def = scope["subgraph_defs"][ct]
+        sg_outputs = sg_def.get("outputs") or []
+        if 0 <= src_slot < len(sg_outputs):
+            link_ids = sg_outputs[src_slot].get("linkIds") or []
+            if link_ids:
+                sg_input_node_id = str((sg_def.get("inputNode") or {}).get("id", -10))
+                child_prefix = f"{scope['prefix']}:{src_node_id}" if scope["prefix"] else str(src_node_id)
+                child_scope = _build_ui_scope(
+                    sg_def.get("nodes") or [],
+                    sg_def.get("links") or [],
+                    scope["subgraph_defs"],
+                    prefix=child_prefix,
+                    input_node_id=sg_input_node_id,
+                    parent_scope=scope,
+                    outer_node=src_node,
+                )
+                inner_src = child_scope["link_map"].get(str(link_ids[0]))
+                if inner_src is not None:
+                    return _trace_ui_source_is_list(str(inner_src[0]), int(inner_src[1]), child_scope, _seen)
+        return False
+
+    inferred = _lookup_node_output_is_list(ct, int(src_slot))
+    return bool(inferred) if inferred is not None else False
+
+
+def _discover_scope_io_ui(
+    scope: dict,
+    inputs: list[dict],
+    outputs: list[dict],
+    modifiers: list[dict],
+    active_sg_ids: frozenset[str],
+):
+    prefix = scope["prefix"]
+    for node in scope["nodes_list"]:
+        if _is_muted_node(node):
+            continue
+        ntype = _node_class_type(node)
+        local_nid = str(node.get("id"))
+        full_nid = f"{prefix}:{local_nid}" if prefix else local_nid
+
+        # Recurse into non-bypassed native subgraphs so boundary nodes inside
+        # subgraphs are discovered and exposed on the outer Subworkflow node.
+        if ntype and ntype in scope["subgraph_defs"] and not _is_bypassed_node(node):
+            if ntype in active_sg_ids:
+                continue
+            sg_def = scope["subgraph_defs"][ntype]
+            sg_input_node_id = str((sg_def.get("inputNode") or {}).get("id", -10))
+            child_scope = _build_ui_scope(
+                sg_def.get("nodes") or [],
+                sg_def.get("links") or [],
+                scope["subgraph_defs"],
+                prefix=full_nid,
+                input_node_id=sg_input_node_id,
+                parent_scope=scope,
+                outer_node=node,
+            )
+            _discover_scope_io_ui(
+                child_scope,
+                inputs,
+                outputs,
+                modifiers,
+                active_sg_ids | {ntype},
+            )
+            continue
+
+        if ntype == SWF_SUBWORKFLOW_INPUT:
+            slot_name = _boundary_slot_name(node, full_nid)
+            slot_order = _boundary_slot_order(node)
+            slot_type = _boundary_output_type(node)
+            default, fallback_node = _extract_ui_input_default_and_fallback_node(local_nid, scope, slot_type)
+            entry = {
+                "node_id": full_nid,
+                "slot_name": slot_name,
+                "type": slot_type,
+                "order": slot_order,
+                "default": default,
+            }
+            if fallback_node is not None and _node_class_type(fallback_node) == "PrimitiveStringMultiline":
+                entry["multiline"] = True
+            for spec_type, spec_opts in _collect_ui_downstream_input_specs(local_nid, scope):
+                _apply_widget_meta_from_spec(entry, spec_type, spec_opts)
+            if entry.get("default") is None and entry["type"] != slot_type:
+                re_default, _ = _extract_ui_input_default_and_fallback_node(local_nid, scope, entry["type"])
+                if re_default is not None:
+                    entry["default"] = re_default
+            log.debug(
+                "[Subworkflow] found UI input boundary node=%s slot=%r type=%s order=%d default=%r",
+                full_nid,
+                slot_name,
+                entry["type"],
+                slot_order,
+                entry.get("default"),
+            )
+            inputs.append(entry)
+        elif ntype == SWF_SUBWORKFLOW_MODIFIER:
+            slot_name = _boundary_slot_name(node, full_nid)
+            slot_order = _boundary_slot_order(node)
+            slot_type = _boundary_output_type(node) or _boundary_value_input_type(node)
+            is_list = _infer_ui_output_is_list(node, scope)
+            log.debug(
+                "[Subworkflow] found UI modifier boundary node=%s slot=%r type=%s order=%d is_output_list=%s",
+                full_nid,
+                slot_name,
+                slot_type,
+                slot_order,
+                is_list,
+            )
+            modifier_info = {
+                "node_id": full_nid,
+                "slot_name": slot_name,
+                "type": slot_type,
+                "order": slot_order,
+                "is_output_list": is_list,
+            }
+            inputs.append({
+                "node_id": full_nid,
+                "slot_name": slot_name,
+                "type": slot_type,
+                "order": slot_order,
+            })
+            outputs.append(modifier_info)
+            modifiers.append({
+                "slot_name": slot_name,
+                "type": slot_type,
+                "order": slot_order,
+                "input_node_id": full_nid,
+                "output_node_id": full_nid,
+                "is_output_list": is_list,
+            })
+        elif ntype == SWF_SUBWORKFLOW_OUTPUT:
+            slot_name = _boundary_slot_name(node, full_nid)
+            slot_order = _boundary_slot_order(node)
+            slot_type = _boundary_output_type(node) or _boundary_value_input_type(node)
+            is_list = _infer_ui_output_is_list(node, scope)
+            log.debug(
+                "[Subworkflow] found UI output boundary node=%s slot=%r type=%s order=%d is_output_list=%s",
+                full_nid,
+                slot_name,
+                slot_type,
+                slot_order,
+                is_list,
+            )
+            outputs.append({
+                "node_id": full_nid,
+                "slot_name": slot_name,
+                "type": slot_type,
+                "order": slot_order,
+                "is_output_list": is_list,
+            })
+
+
+def _discover_workflow_io_ui(data: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    nodes_list = data.get("nodes", [])
+    subgraph_defs = _build_subgraph_defs(data)
+    root_scope = _build_ui_scope(nodes_list, data.get("links", []), subgraph_defs)
+
+    inputs, outputs, modifiers = [], [], []
+    _discover_scope_io_ui(root_scope, inputs, outputs, modifiers, frozenset())
+
+    inputs.sort(key=_slot_sort_key)
+    outputs.sort(key=_slot_sort_key)
+    modifiers.sort(key=lambda x: (_slot_sort_key(x, "output_node_id"), x["slot_name"]))
+    return inputs, outputs, modifiers
+
+
+def _infer_api_downstream_specs(boundary_nid: str, data: dict) -> list[tuple[str | None, dict]]:
+    specs: list[tuple[str | None, dict]] = []
+    for nid, node in data.items():
+        if str(nid).startswith("_") or not isinstance(node, dict):
+            continue
+        ct = node.get("class_type", "")
+        if ct in _BOUNDARY_NODE_TYPES:
+            continue
+        for inp_name, inp_val in (node.get("inputs") or {}).items():
+            if _is_api_link(inp_val) and str(inp_val[0]) == str(boundary_nid):
+                st, sopts = _lookup_node_input_spec(ct, inp_name)
+                if st or sopts:
+                    specs.append((st, sopts))
+    return specs
+
+
+def _infer_api_downstream_type(boundary_nid: str, data: dict) -> str | None:
+    for st, _ in _infer_api_downstream_specs(boundary_nid, data):
+        if st:
+            return st
+    return None
+
+
+def _infer_api_upstream_type(link_val, data: dict, _seen: set | None = None) -> str | None:
+    if not _is_api_link(link_val):
+        return None
+    src_id, src_slot = str(link_val[0]), int(link_val[1])
+    if _seen is None:
+        _seen = set()
+    if src_id in _seen:
+        return None
+    _seen.add(src_id)
+    src_node = data.get(src_id)
+    if not isinstance(src_node, dict):
+        return None
+    ct = src_node.get("class_type", "")
+    if ct in _BOUNDARY_NODE_TYPES:
+        inner_val = (src_node.get("inputs") or {}).get("value")
+        return _infer_api_upstream_type(inner_val, data, _seen)
+    return _lookup_node_output_type(ct, src_slot)
+
+
+def _infer_api_output_is_list(link_val, data: dict, _seen: set | None = None) -> bool:
+    if not _is_api_link(link_val):
+        return False
+    src_id, src_slot = str(link_val[0]), int(link_val[1])
+    if _seen is None:
+        _seen = set()
+    if src_id in _seen:
+        return False
+    _seen.add(src_id)
+    src_node = data.get(src_id)
+    if not isinstance(src_node, dict):
+        return False
+    ct = src_node.get("class_type", "")
+    if ct in _BOUNDARY_NODE_TYPES:
+        inner_val = (src_node.get("inputs") or {}).get("value")
+        return _infer_api_output_is_list(inner_val, data, _seen)
+    inferred = _lookup_node_output_is_list(ct, src_slot)
+    return bool(inferred) if inferred is not None else False
+
+
+def _infer_python_literal_type(value) -> str | None:
+    if isinstance(value, bool):
+        return "BOOLEAN"
+    if isinstance(value, int):
+        return "INT"
+    if isinstance(value, float):
+        return "FLOAT"
+    if isinstance(value, str):
+        return "STRING"
+    return None
+
+
+def _api_slot_order(node_inputs: dict) -> int:
+    raw = node_inputs.get("order", 0)
+    if isinstance(raw, bool):
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _discover_workflow_io_api(data: dict) -> tuple[list[dict], list[dict], list[dict]]:
     inputs, outputs, modifiers = [], [], []
     for nid, node in data.items():
-        if nid.startswith("_"):
+        if str(nid).startswith("_") or not isinstance(node, dict):
             continue
         ct = node.get("class_type", "")
-        slot = node.get("inputs", {}).get("slot_name", nid)
+        node_inputs = node.get("inputs") or {}
+        slot = node_inputs.get("slot_name", nid)
+        slot_order = _api_slot_order(node_inputs)
         if ct == SWF_SUBWORKFLOW_INPUT:
-            value_input = node.get("inputs", {}).get("value")
-            # Only treat as a literal default when it is not a graph link reference.
-            default = None
-            if not (
-                isinstance(value_input, list)
-                and len(value_input) == 2
-                and isinstance(value_input[0], (str, int))
-            ):
-                default = value_input
-            log.debug("[Subworkflow] found API input boundary node=%s slot=%r type=* default=%r", nid, slot, default)
-            inputs.append({"node_id": nid, "slot_name": slot, "type": "*", "default": default})
+            value_input = node_inputs.get("value")
+            default = None if _is_api_link(value_input) else value_input
+            downstream_specs = _infer_api_downstream_specs(str(nid), data)
+            slot_type = (
+                next((st for st, _ in downstream_specs if st), None)
+                or _infer_api_upstream_type(value_input, data)
+                or _infer_python_literal_type(default)
+                or "*"
+            )
+            entry = {
+                "node_id": str(nid),
+                "slot_name": slot,
+                "type": slot_type,
+                "order": slot_order,
+                "default": default,
+            }
+            for st, sopts in downstream_specs:
+                _apply_widget_meta_from_spec(entry, st, sopts)
+            log.debug(
+                "[Subworkflow] found API input boundary node=%s slot=%r type=%s order=%d default=%r",
+                nid,
+                slot,
+                entry["type"],
+                slot_order,
+                entry.get("default"),
+            )
+            inputs.append(entry)
         elif ct == SWF_SUBWORKFLOW_MODIFIER:
-            log.debug("[Subworkflow] found API modifier boundary node=%s slot=%r type=*", nid, slot)
-            modifier_info = {"node_id": nid, "slot_name": slot, "type": "*"}
-            inputs.append(modifier_info)
-            outputs.append(modifier_info)
+            value_input = node_inputs.get("value")
+            slot_type = (
+                _infer_api_upstream_type(value_input, data)
+                or _infer_api_downstream_type(str(nid), data)
+                or "*"
+            )
+            is_list = _infer_api_output_is_list(value_input, data)
+            log.debug(
+                "[Subworkflow] found API modifier boundary node=%s slot=%r type=%s order=%d is_output_list=%s",
+                nid,
+                slot,
+                slot_type,
+                slot_order,
+                is_list,
+            )
+            inputs.append({
+                "node_id": str(nid),
+                "slot_name": slot,
+                "type": slot_type,
+                "order": slot_order,
+            })
+            outputs.append({
+                "node_id": str(nid),
+                "slot_name": slot,
+                "type": slot_type,
+                "order": slot_order,
+                "is_output_list": is_list,
+            })
             modifiers.append({
                 "slot_name": slot,
-                "type": "*",
-                "input_node_id": nid,
-                "output_node_id": nid,
+                "type": slot_type,
+                "order": slot_order,
+                "input_node_id": str(nid),
+                "output_node_id": str(nid),
+                "is_output_list": is_list,
             })
         elif ct == SWF_SUBWORKFLOW_OUTPUT:
-            log.debug("[Subworkflow] found API output boundary node=%s slot=%r type=*", nid, slot)
-            outputs.append({"node_id": nid, "slot_name": slot, "type": "*"})
-    inputs.sort(key=lambda x: _sort_key(x["node_id"]))
-    outputs.sort(key=lambda x: _sort_key(x["node_id"]))
-    modifiers.sort(key=lambda x: (_sort_key(x["output_node_id"]), x["slot_name"]))
+            value_input = node_inputs.get("value")
+            slot_type = (
+                _infer_api_upstream_type(value_input, data)
+                or _infer_api_downstream_type(str(nid), data)
+                or "*"
+            )
+            is_list = _infer_api_output_is_list(value_input, data)
+            log.debug(
+                "[Subworkflow] found API output boundary node=%s slot=%r type=%s order=%d is_output_list=%s",
+                nid,
+                slot,
+                slot_type,
+                slot_order,
+                is_list,
+            )
+            outputs.append({
+                "node_id": str(nid),
+                "slot_name": slot,
+                "type": slot_type,
+                "order": slot_order,
+                "is_output_list": is_list,
+            })
+    inputs.sort(key=_slot_sort_key)
+    outputs.sort(key=_slot_sort_key)
+    modifiers.sort(key=lambda x: (_slot_sort_key(x, "output_node_id"), x["slot_name"]))
     return inputs, outputs, modifiers
 
 
@@ -458,6 +1385,10 @@ def _parse_link(lnk) -> tuple[str, str, int, str, int]:
             int(lnk.get("target_slot", 0)),
         )
     return (str(lnk[0]), str(lnk[1]), int(lnk[2]), str(lnk[3]), int(lnk[4]))
+
+
+def _is_muted_node(node: dict) -> bool:
+    return node.get("mode") == 2
 
 
 def _is_bypassed_node(node: dict) -> bool:
@@ -544,6 +1475,8 @@ def _build_widget_value_sources(
     """
     value_sources: dict[str, dict[int, object]] = {}
     for node in nodes_list:
+        if _is_muted_node(node):
+            continue
         node_id = str(node.get("id"))
         class_type = _node_class_type(node)
         if not _is_ui_widget_value_node(node, class_type, subgraph_defs):
@@ -1283,10 +2216,52 @@ def _next_controlled_value(value, input_type, opts: dict, mode: str):
     return value
 
 
+def _nodes_have_active_control_after_generate(nodes_list: list) -> bool:
+    for node in nodes_list:
+        if _is_muted_node(node) or _is_bypassed_node(node):
+            continue
+        class_type = _node_class_type(node)
+        widgets_values = node.get("widgets_values")
+        if not class_type or not isinstance(widgets_values, list):
+            continue
+
+        node_inputs = node.get("inputs") or []
+        linked_names = {
+            inp.get("name")
+            for inp in node_inputs
+            if inp.get("name") and inp.get("link") is not None
+        }
+        for spec in _resolve_positional_widget_specs(class_type, linked_names, widgets_values, node_inputs):
+            control_index = spec["control_index"]
+            if control_index is None or control_index >= len(widgets_values):
+                continue
+            mode = str(widgets_values[control_index]).strip().lower()
+            if mode not in ("fixed", "none", ""):
+                return True
+    return False
+
+
+def workflow_has_active_control_after_generate(data: dict) -> bool:
+    """
+    Return True if a UI-format workflow contains at least one active (unmuted,
+    unbypassed) control-after-generate widget whose mode mutates between runs.
+    """
+    if not isinstance(data, dict) or not is_ui_format(data):
+        return False
+    if _nodes_have_active_control_after_generate(data.get("nodes", [])):
+        return True
+    for subgraph in ((data.get("definitions") or {}).get("subgraphs") or []):
+        if isinstance(subgraph, dict) and _nodes_have_active_control_after_generate(subgraph.get("nodes") or []):
+            return True
+    return False
+
+
 def _apply_control_after_generate_to_nodes(nodes_list: list, location: str) -> tuple[int, int]:
     candidates = 0
     changed = 0
     for node in nodes_list:
+        if _is_muted_node(node) or _is_bypassed_node(node):
+            continue
         class_type = _node_class_type(node)
         widgets_values = node.get("widgets_values")
         if not class_type or not isinstance(widgets_values, list):
@@ -1378,6 +2353,7 @@ def build_expansion(
     selected_outputs_info: list[dict] | None = None,
     boundary_inputs_info: list[dict] | None = None,
     boundary_outputs_info: list[dict] | None = None,
+    prune_unused: bool = True,
 ):
     """
     Build a GraphBuilder subgraph from an inner workflow.
@@ -1387,10 +2363,10 @@ def build_expansion(
     Returns (output_refs, graph).
     """
     info = get_workflow_interface(data)
-    runtime_inputs_info = runtime_inputs_info or info["inputs"]
-    selected_outputs_info = selected_outputs_info or info["outputs"]
-    boundary_inputs_info = boundary_inputs_info or info["raw_inputs"]
-    boundary_outputs_info = boundary_outputs_info or info["raw_outputs"]
+    runtime_inputs_info = info["inputs"] if runtime_inputs_info is None else runtime_inputs_info
+    selected_outputs_info = info["outputs"] if selected_outputs_info is None else selected_outputs_info
+    boundary_inputs_info = info["raw_inputs"] if boundary_inputs_info is None else boundary_inputs_info
+    boundary_outputs_info = info["raw_outputs"] if boundary_outputs_info is None else boundary_outputs_info
 
     if is_ui_format(data):
         output_refs, graph = _build_expansion_ui(
@@ -1410,7 +2386,10 @@ def build_expansion(
             boundary_inputs_info,
             boundary_outputs_info,
         )
-    return _wrap_expansion_outputs(graph, output_refs), graph
+    wrapped_refs = _wrap_expansion_outputs(graph, output_refs)
+    if prune_unused:
+        _prune_dead_branches(graph, wrapped_refs)
+    return wrapped_refs, graph
 
 
 def _wrap_expansion_outputs(graph: GraphBuilder, output_refs: list) -> list:
@@ -1478,10 +2457,32 @@ def _iter_graph_link_node_ids(value):
         yield from _iter_graph_link_node_ids(item)
 
 
-def _prune_graph_to_output_refs(graph: GraphBuilder, output_refs: list):
-    """Keep only nodes required to produce the selected expansion outputs."""
+def _is_output_node_class(class_type: str | None) -> bool:
+    if not class_type:
+        return False
+    try:
+        import nodes as _comfy_nodes
+    except Exception:
+        return False
+    cls = _comfy_nodes.NODE_CLASS_MAPPINGS.get(class_type)
+    if cls is None:
+        return False
+    if getattr(cls, "OUTPUT_NODE", False):
+        return True
+    get_schema = getattr(cls, "GET_SCHEMA", None)
+    if callable(get_schema):
+        try:
+            schema = get_schema()
+            if getattr(schema, "is_output_node", False):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _prune_graph_to_roots(graph: GraphBuilder, root_node_ids: list[str], reason: str):
     required: set[str] = set()
-    pending = list(_iter_graph_link_node_ids(output_refs))
+    pending = list(root_node_ids)
 
     while pending:
         node_id = pending.pop()
@@ -1498,10 +2499,25 @@ def _prune_graph_to_output_refs(graph: GraphBuilder, output_refs: list):
     for node_id in removed:
         del graph.nodes[node_id]
     if removed:
-        log.debug(
-            "[Subworkflow] pruned %d unrelated node(s) from modifier source expansion",
-            len(removed),
-        )
+        log.debug("[Subworkflow] pruned %d %s", len(removed), reason)
+
+
+def _prune_dead_branches(graph: GraphBuilder, output_refs: list):
+    """
+    Prune disconnected / dead inner branches that feed neither an exposed
+    Subworkflow output nor an inner OUTPUT_NODE (e.g. SaveImage / SaveVideo).
+    """
+    roots = list(_iter_graph_link_node_ids(output_refs))
+    for nid, node in graph.nodes.items():
+        if _is_output_node_class(getattr(node, "class_type", None)):
+            roots.append(nid)
+    _prune_graph_to_roots(graph, roots, "dead inner branch node(s) from expansion")
+
+
+def _prune_graph_to_output_refs(graph: GraphBuilder, output_refs: list):
+    """Keep only nodes required to produce the selected expansion outputs."""
+    roots = list(_iter_graph_link_node_ids(output_refs))
+    _prune_graph_to_roots(graph, roots, "unrelated node(s) from modifier source expansion")
 
 
 def _is_graph_link(value) -> bool:
@@ -1575,6 +2591,8 @@ def _missing_ui_nodes(nodes_list: list[dict], subgraph_defs: dict) -> list[dict]
     missing = []
     seen = set()
     for node in nodes_list:
+        if _is_muted_node(node):
+            continue
         node_id = str(node.get("id"))
         class_type = _node_class_type(node)
         if not class_type:
@@ -1657,18 +2675,70 @@ def validate_workflow_nodes_installed(data: dict):
         raise RuntimeError(_format_missing_node_error(missing, "API"))
 
 
-def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
-                     outer_resolve_fn, graph, id_prefix: str) -> list:
+def _boundary_value_src(
+    node_id: str,
+    nodes_by_id: dict,
+    link_map: dict,
+    fallback_dst_to_src: dict[str, tuple[str, int]],
+) -> tuple[str, int] | None:
+    """
+    Resolve the incoming source `(src_node_id, src_slot)` connected specifically
+    to the `value` input socket of a boundary node (SubworkflowInput,
+    SubworkflowOutput, or SubworkflowModifier).
+
+    Avoids accidentally binding to another converted input such as `slot_name`.
+    """
+    node = nodes_by_id.get(str(node_id))
+    if isinstance(node, dict) and node.get("inputs"):
+        saw_value_input = False
+        for inp in node.get("inputs") or []:
+            if inp.get("name") == "value":
+                saw_value_input = True
+                link_id = inp.get("link")
+                if link_id is not None:
+                    return link_map.get(str(link_id))
+                return None
+        if saw_value_input:
+            return None
+    return fallback_dst_to_src.get(str(node_id))
+
+
+def _expand_subgraph(
+    outer_node: dict,
+    sg_def: dict,
+    outer_link_map: dict,
+    outer_resolve_fn,
+    graph,
+    id_prefix: str,
+    subgraph_defs: dict | None = None,
+    active_subgraph_ids: frozenset[str] | None = None,
+    boundary_ctx: dict | None = None,
+    boundary_prefix: str | None = None,
+) -> list:
     """
     Expand a subgraph (group node) definition inline into the GraphBuilder.
 
-    The subgraph uses two virtual boundary nodes:
-      inputNode  (id = inputNode.id, e.g. -10): outputs carry each outer input value
-      outputNode (id = outputNode.id, e.g. -20): inputs receive the subgraph outputs
+    Supports nested subgraphs, muted nodes (mode=2), chained bypassed nodes
+    (mode=4), UI widget-value sources, and Subworkflow Input / Output / Modifier
+    boundary nodes placed inside the subgraph.
 
     Returns a list of NodeRefs corresponding to sg_def['outputs'].
     """
     import nodes as _comfy_nodes
+
+    subgraph_defs = subgraph_defs or {}
+    sg_id = sg_def.get("id")
+    active_ids = active_subgraph_ids or frozenset()
+    if sg_id:
+        if sg_id in active_ids:
+            raise ValueError(f"Recursive native subgraph cycle detected involving subgraph {sg_id!r}.")
+        active_ids = active_ids | {sg_id}
+
+    b_prefix = boundary_prefix if boundary_prefix is not None else id_prefix
+    fi_node_ids = boundary_ctx["fi_node_ids"] if boundary_ctx else set()
+    fo_node_ids = boundary_ctx["fo_node_ids"] if boundary_ctx else set()
+    fi_value = boundary_ctx["fi_value"] if boundary_ctx else {}
+    func_node_ids = fi_node_ids | fo_node_ids
 
     sg_nodes       = sg_def.get("nodes") or []
     sg_links       = sg_def.get("links") or []
@@ -1679,8 +2749,38 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
     # Parse inner links.
     parsed = [_parse_link(lnk) for lnk in sg_links]
     sg_link_map = {lid: (src, ss) for lid, src, ss, _, _ in parsed}
+    sg_nodes_by_id = {str(node.get("id")): node for node in sg_nodes}
+    sg_dst_to_src: dict[str, tuple[str, int]] = {}
+    for _, src, ss, dst, _ in parsed:
+        sg_dst_to_src.setdefault(dst, (src, ss))
+
+    sg_muted_ids = {str(node.get("id")) for node in sg_nodes if _is_muted_node(node)}
     sg_bypass_sources = _build_bypass_sources(sg_nodes, sg_link_map)
-    sg_value_sources = _build_widget_value_sources(sg_nodes, subgraph_defs={})
+    sg_value_sources = _build_widget_value_sources(sg_nodes, subgraph_defs=subgraph_defs)
+
+    # Identify any SWF boundary nodes located directly inside this subgraph.
+    sg_local_fi: dict[str, str] = {}   # local_nid -> full_boundary_id
+    sg_local_fo: dict[str, str] = {}   # local_nid -> full_boundary_id
+    sg_local_func: set[str] = set()
+    sg_fo_src: dict[str, tuple[str, int] | None] = {}
+    sg_fi_fallback_src: dict[str, tuple[str, int]] = {}
+
+    if boundary_ctx:
+        for node in sg_nodes:
+            nid = str(node.get("id"))
+            if nid in sg_muted_ids:
+                continue
+            full_id = f"{b_prefix}:{nid}" if b_prefix else nid
+            if full_id in fi_node_ids:
+                sg_local_fi[nid] = full_id
+                sg_local_func.add(nid)
+                fb = _boundary_value_src(nid, sg_nodes_by_id, sg_link_map, sg_dst_to_src)
+                if fb is not None:
+                    sg_fi_fallback_src[nid] = fb
+            if full_id in fo_node_ids:
+                sg_local_fo[nid] = full_id
+                sg_local_func.add(nid)
+                sg_fo_src[nid] = _boundary_value_src(nid, sg_nodes_by_id, sg_link_map, sg_dst_to_src)
 
     # Build outer_values_by_slot: {subgraph_input_slot_index -> resolved value}
     sg_input_name_to_slot = {inp.get("name"): i for i, inp in enumerate(sg_inputs_def)}
@@ -1695,19 +2795,23 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
                 if src:
                     outer_values_by_slot[slot_idx] = outer_resolve_fn(src[0], src[1])
 
-    # Pass 1: register inner nodes (with prefixed IDs to avoid conflicts).
+    # Pass 1: register regular inner nodes (skip boundary, muted, bypassed, widget-value, nested subgraphs).
     sg_refs: dict = {}
+    nested_subgraph_nodes: dict[str, tuple[dict, str]] = {}
+    sg_subgraph_outputs: dict[str, list] = {}
+
     for node in sg_nodes:
         nid = str(node.get("id"))
-        if nid in sg_bypass_sources:
+        if nid in sg_local_func or nid in sg_muted_ids or nid in sg_bypass_sources or nid in sg_value_sources:
             continue
-        if nid in sg_value_sources:
-            continue
-        ct  = _node_class_type(node)
+        ct = _node_class_type(node)
         if not ct:
             log.warning("[Subworkflow] subgraph node id=%s has no class_type, skipping", nid)
             continue
-        if _is_ui_decoration_node(node, ct, subgraph_defs={}):
+        if ct in subgraph_defs:
+            nested_subgraph_nodes[nid] = (node, ct)
+            continue
+        if _is_ui_decoration_node(node, ct, subgraph_defs=subgraph_defs):
             continue
         if ct not in _comfy_nodes.NODE_CLASS_MAPPINGS:
             log.warning("[Subworkflow] subgraph node id=%s type=%r not in NODE_CLASS_MAPPINGS, skipping", nid, ct)
@@ -1716,32 +2820,87 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
         _hide_expanded_node_display(gb_node)
         sg_refs[nid] = gb_node
 
-    def resolve_sg_link(link_id: str):
-        src = sg_link_map.get(str(link_id))
-        if src is None:
+    def expand_nested_subgraph(nid: str, _expanding: set[str] | None = None):
+        if nid in sg_subgraph_outputs:
+            return sg_subgraph_outputs[nid]
+        entry = nested_subgraph_nodes.get(nid)
+        if entry is None:
             return None
-        src_id, src_slot = str(src[0]), int(src[1])
+        if _expanding is None:
+            _expanding = set()
+        if nid in _expanding:
+            raise ValueError(f"Cyclic nested subgraph reference at node {nid!r}.")
+        _expanding.add(nid)
+        sub_node, sub_ct = entry
+        refs = _expand_subgraph(
+            outer_node=sub_node,
+            sg_def=subgraph_defs[sub_ct],
+            outer_link_map=sg_link_map,
+            outer_resolve_fn=lambda s_id, s_slot: resolve_sg_node_slot(s_id, s_slot),
+            graph=graph,
+            id_prefix=f"{id_prefix}_{nid}",
+            subgraph_defs=subgraph_defs,
+            active_subgraph_ids=active_ids,
+            boundary_ctx=boundary_ctx,
+            boundary_prefix=f"{b_prefix}:{nid}" if b_prefix else nid,
+        )
+        sg_subgraph_outputs[nid] = refs
+        return refs
+
+    def resolve_sg_input_boundary(local_nid: str, _seen: set | None = None):
+        full_id = sg_local_fi[local_nid]
+        val = fi_value.get(full_id)
+        if val is not None:
+            return val
+        fb = sg_fi_fallback_src.get(local_nid)
+        return resolve_sg_node_slot(fb[0], fb[1], _seen) if fb else None
+
+    def resolve_sg_node_slot(src_id: str, src_slot: int, _seen: set | None = None):
+        src_id = str(src_id)
+        src_slot = int(src_slot)
+        if _seen is None:
+            _seen = set()
+        key = (src_id, src_slot)
+        if key in _seen:
+            raise ValueError(f"Cyclic link detected inside subgraph {sg_id or id_prefix!r} at node {src_id}:{src_slot}.")
+        _seen.add(key)
+
+        if src_id in sg_muted_ids:
+            log.debug("[Subworkflow] subgraph link from muted node %s slot %d ignored", src_id, src_slot)
+            return None
+        if src_id in sg_local_fi:
+            return resolve_sg_input_boundary(src_id, _seen)
+        if src_id in sg_local_fo:
+            fo_src = sg_fo_src.get(src_id)
+            return resolve_sg_node_slot(fo_src[0], fo_src[1], _seen) if fo_src else None
         if src_id in sg_bypass_sources:
             bypass_src = sg_bypass_sources[src_id].get(src_slot)
             if bypass_src is None:
                 log.warning("[Subworkflow] subgraph bypass node %s slot %d has no source", src_id, src_slot)
                 return None
-            if str(bypass_src[0]) == input_node_id:
-                return outer_values_by_slot.get(int(bypass_src[1]))
-            ref = sg_refs.get(str(bypass_src[0]))
-            if ref is None:
-                log.warning("[Subworkflow] subgraph bypass node %s source %s not in sg_refs", src_id, bypass_src[0])
-                return None
-            return ref.out(int(bypass_src[1]))
+            return resolve_sg_node_slot(bypass_src[0], bypass_src[1], _seen)
         if src_id in sg_value_sources:
             return sg_value_sources[src_id].get(src_slot)
         if src_id == input_node_id:
             return outer_values_by_slot.get(src_slot)
+        if src_id in nested_subgraph_nodes:
+            refs = expand_nested_subgraph(src_id)
+            return refs[src_slot] if refs and src_slot < len(refs) else None
         ref = sg_refs.get(src_id)
         if ref is None:
-            log.warning("[Subworkflow] subgraph link %s src node %s not in sg_refs", link_id, src_id)
+            log.warning("[Subworkflow] subgraph src node %s slot %d not in sg_refs", src_id, src_slot)
             return None
         return ref.out(src_slot)
+
+    def resolve_sg_link(link_id: str):
+        src = sg_link_map.get(str(link_id))
+        if src is None:
+            return None
+        return resolve_sg_node_slot(src[0], src[1])
+
+    # Expand any nested subgraphs not yet triggered lazily.
+    for nid in list(nested_subgraph_nodes):
+        expand_nested_subgraph(nid)
 
     # Pass 2: wire inner nodes.
     for node in sg_nodes:
@@ -1764,8 +2923,8 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
                     gb_node.set_input(name, resolved)
                 else:
                     src = sg_link_map.get(str(link_id))
-                    if src and str(src[0]) == input_node_id:
-                        pass  # outer not wired -- fall through to inner widget default
+                    if src and (str(src[0]) == input_node_id or str(src[0]) in sg_muted_ids):
+                        pass  # outer not wired or source muted -- fall through to inner widget default
                     else:
                         linked_names.add(name)
                         log.warning("[Subworkflow] subgraph node %s (%s) input %r unresolved", nid, ct, name)
@@ -1778,6 +2937,20 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
             widgets_values_named=node.get("widgets_values_named"),
         ).items():
             gb_node.set_input(wname, val)
+
+    # Publish resolved outputs for any SubworkflowOutput / SubworkflowModifier
+    # boundary nodes located inside this subgraph.
+    if boundary_ctx and sg_local_fo:
+        fo_resolved = boundary_ctx["fo_resolved"]
+        for local_nid, full_id in sg_local_fo.items():
+            src = sg_fo_src.get(local_nid)
+            if src is None and local_nid in sg_local_fi:
+                fo_resolved[full_id] = resolve_sg_input_boundary(local_nid)
+            elif src is not None:
+                fo_resolved[full_id] = resolve_sg_node_slot(src[0], src[1])
+            else:
+                log.warning("[Subworkflow] Subworkflow Output node=%s inside subgraph has no incoming value link", full_id)
+                fo_resolved[full_id] = None
 
     # Collect output refs from the subgraph's virtual outputNode.
     output_refs = []
@@ -1792,23 +2965,7 @@ def _expand_subgraph(outer_node: dict, sg_def: dict, outer_link_map: dict,
             log.warning("[Subworkflow] subgraph output link %s not in sg_link_map", link_ids[0])
             output_refs.append(None)
             continue
-        src_id, src_slot = str(src[0]), int(src[1])
-        if src_id in sg_bypass_sources:
-            bypass_src = sg_bypass_sources[src_id].get(src_slot)
-            if bypass_src is None:
-                log.warning("[Subworkflow] subgraph output bypass node %s slot %d has no source", src_id, src_slot)
-                output_refs.append(None)
-                continue
-            src_id, src_slot = str(bypass_src[0]), int(bypass_src[1])
-            if src_id == input_node_id:
-                output_refs.append(outer_values_by_slot.get(src_slot))
-                continue
-        ref = sg_refs.get(src_id)
-        if ref is None:
-            log.warning("[Subworkflow] subgraph output src node %s not in sg_refs", src_id)
-            output_refs.append(None)
-            continue
-        output_refs.append(ref.out(src_slot))
+        output_refs.append(resolve_sg_node_slot(src[0], src[1]))
 
     return output_refs
 
@@ -1828,6 +2985,7 @@ def _build_expansion_ui(
 
     parsed_links = [_parse_link(lnk) for lnk in links_list]
     link_map = {lid: (src, ss) for lid, src, ss, _, _ in parsed_links}
+    muted_ids = {str(node.get("id")) for node in nodes_list if _is_muted_node(node)}
     bypass_sources = _build_bypass_sources(nodes_list, link_map)
     value_sources = _build_widget_value_sources(nodes_list, subgraph_defs)
     nodes_by_id = {str(node.get("id")): node for node in nodes_list}
@@ -1840,7 +2998,11 @@ def _build_expansion_ui(
     fi_node_ids  = {inp["node_id"] for inp in boundary_inputs_info}
     fo_node_ids  = {out["node_id"] for out in boundary_outputs_info}
     func_node_ids = fi_node_ids | fo_node_ids
-    fo_src = {out["node_id"]: dst_to_src.get(out["node_id"]) for out in boundary_outputs_info}
+    fo_src = {
+        out["node_id"]: _boundary_value_src(out["node_id"], nodes_by_id, link_map, dst_to_src)
+        for out in boundary_outputs_info
+        if ":" not in str(out["node_id"])
+    }
 
     fi_value = {
         inp["node_id"]: outer_inputs.get(f"swf_in_{i}")
@@ -1848,27 +3010,18 @@ def _build_expansion_ui(
     }
     fi_fallback_src: dict[str, tuple[str, int]] = {}
     for inp in boundary_inputs_info:
-        node = nodes_by_id.get(inp["node_id"]) or {}
-        node_inputs = node.get("inputs") or []
-        fallback_link = None
-        for node_input in node_inputs:
-            if node_input.get("name") == "value" and node_input.get("link") is not None:
-                fallback_link = node_input.get("link")
-                break
-        if fallback_link is None:
-            for node_input in node_inputs:
-                if node_input.get("link") is not None:
-                    fallback_link = node_input.get("link")
-                    break
-        if fallback_link is not None:
-            src = link_map.get(str(fallback_link))
-            if src is not None:
-                fi_fallback_src[inp["node_id"]] = src
+        if ":" in str(inp["node_id"]):
+            continue  # handled inside _expand_subgraph
+        src = _boundary_value_src(inp["node_id"], nodes_by_id, link_map, dst_to_src)
+        if src is not None:
+            fi_fallback_src[inp["node_id"]] = src
 
     missing = [
         f"swf_in_{i}:{inp['slot_name']}({inp['node_id']})"
         for i, inp in enumerate(runtime_inputs_info)
-        if outer_inputs.get(f"swf_in_{i}") is None and inp["node_id"] not in fi_fallback_src
+        if ":" not in str(inp["node_id"])
+        and outer_inputs.get(f"swf_in_{i}") is None
+        and inp["node_id"] not in fi_fallback_src
     ]
     if missing:
         log.warning("[Subworkflow] missing UI inner input value(s) and fallback link(s): %s", missing)
@@ -1882,32 +3035,77 @@ def _build_expansion_ui(
 
     graph = GraphBuilder()
     node_refs: dict = {}
+    subgraph_nodes: dict[str, tuple[dict, str]] = {}
     subgraph_outputs: dict = {}  # nid -> [output_ref, ...]
+    boundary_ctx = {
+        "fi_node_ids": fi_node_ids,
+        "fo_node_ids": fo_node_ids,
+        "fi_value": fi_value,
+        "fo_resolved": {},
+    }
 
-    def resolve_input_boundary_value(node_id: str):
+    def expand_top_subgraph(nid: str, _expanding: set[str] | None = None):
+        if nid in subgraph_outputs:
+            return subgraph_outputs[nid]
+        entry = subgraph_nodes.get(nid)
+        if entry is None:
+            return None
+        if _expanding is None:
+            _expanding = set()
+        if nid in _expanding:
+            raise ValueError(f"Cyclic top-level subgraph dependency at node {nid!r}.")
+        _expanding.add(nid)
+        sg_node, sg_ct = entry
+        refs = _expand_subgraph(
+            outer_node=sg_node,
+            sg_def=subgraph_defs[sg_ct],
+            outer_link_map=link_map,
+            outer_resolve_fn=resolve_link,
+            graph=graph,
+            id_prefix=nid,
+            subgraph_defs=subgraph_defs,
+            boundary_ctx=boundary_ctx,
+            boundary_prefix=nid,
+        )
+        subgraph_outputs[nid] = refs
+        return refs
+
+    def resolve_input_boundary_value(node_id: str, _seen: set | None = None):
         value = fi_value.get(node_id)
         if value is not None:
             return value
         src = fi_fallback_src.get(node_id)
-        return resolve_link(src[0], src[1]) if src else None
+        return resolve_link(src[0], src[1], _seen) if src else None
 
-    def resolve_link(src_node_id: str, src_slot: int):
-        if src_node_id in fi_value:
-            return resolve_input_boundary_value(src_node_id)
+    def resolve_link(src_node_id: str, src_slot: int, _seen: set | None = None):
+        src_node_id = str(src_node_id)
+        src_slot = int(src_slot)
+        if _seen is None:
+            _seen = set()
+        key = (src_node_id, src_slot)
+        if key in _seen:
+            raise ValueError(f"Cyclic link detected in UI workflow at node {src_node_id}:{src_slot}.")
+        _seen.add(key)
+
+        if src_node_id in muted_ids:
+            log.debug("[Subworkflow] link from muted node %s slot %d ignored", src_node_id, src_slot)
+            return None
+        if src_node_id in fi_node_ids:
+            return resolve_input_boundary_value(src_node_id, _seen)
         if src_node_id in fo_src:
             src = fo_src[src_node_id]
-            return resolve_link(src[0], src[1]) if src else None
+            return resolve_link(src[0], src[1], _seen) if src else None
         if src_node_id in bypass_sources:
             src = bypass_sources[src_node_id].get(src_slot)
             if src is None:
                 log.warning("[Subworkflow] bypass node %s slot %d has no source", src_node_id, src_slot)
                 return None
-            return resolve_link(src[0], src[1])
+            return resolve_link(src[0], src[1], _seen)
         if src_node_id in value_sources:
             return value_sources[src_node_id].get(src_slot)
-        if src_node_id in subgraph_outputs:
-            refs = subgraph_outputs[src_node_id]
-            return refs[src_slot] if src_slot < len(refs) else None
+        if src_node_id in subgraph_nodes:
+            refs = expand_top_subgraph(src_node_id)
+            return refs[src_slot] if refs and src_slot < len(refs) else None
         ref = node_refs.get(src_node_id)
         if ref is None:
             log.warning("[Subworkflow] node %s slot %d unresolvable", src_node_id, src_slot)
@@ -1915,21 +3113,18 @@ def _build_expansion_ui(
 
     import nodes as _comfy_nodes
 
-    # Pass 1: register regular inner nodes (skip SWF boundary and subgraph nodes).
+    # Pass 1: register regular inner nodes (skip SWF boundary, muted, bypassed, widget-value, subgraph).
     for node in nodes_list:
         nid = str(node["id"])
-        if nid in func_node_ids:
-            continue
-        if nid in bypass_sources:
-            continue
-        if nid in value_sources:
+        if nid in func_node_ids or nid in muted_ids or nid in bypass_sources or nid in value_sources:
             continue
         ct = _node_class_type(node)
         if not ct:
             log.warning("[Subworkflow] node id=%s has no resolvable class_type, skipping", nid)
             continue
         if ct in subgraph_defs:
-            continue  # expanded separately below
+            subgraph_nodes[nid] = (node, ct)
+            continue  # expanded lazily / in subgraph pass below
         if _is_ui_decoration_node(node, ct, subgraph_defs):
             continue
         if ct not in _comfy_nodes.NODE_CLASS_MAPPINGS:
@@ -1940,31 +3135,13 @@ def _build_expansion_ui(
         node_refs[nid] = gb_node
 
     # Subgraph expansion pass (runs after pass 1 so node_refs is populated).
-    for node in nodes_list:
-        nid = str(node["id"])
-        if nid in func_node_ids:
-            continue
-        if nid in bypass_sources:
-            continue
-        if nid in value_sources:
-            continue
-        ct = _node_class_type(node)
-        if not ct or ct not in subgraph_defs:
-            continue
-        refs = _expand_subgraph(
-            outer_node=node,
-            sg_def=subgraph_defs[ct],
-            outer_link_map=link_map,
-            outer_resolve_fn=resolve_link,
-            graph=graph,
-            id_prefix=nid,
-        )
-        subgraph_outputs[nid] = refs
+    for nid in list(subgraph_nodes):
+        expand_top_subgraph(nid)
 
     # Pass 2: wire inputs for regular inner nodes.
     for node in nodes_list:
         nid = str(node["id"])
-        if nid in func_node_ids:
+        if nid in func_node_ids or nid in muted_ids:
             continue
         gb_node = node_refs.get(nid)
         if gb_node is None:
@@ -1979,15 +3156,19 @@ def _build_expansion_ui(
             link_id = inp.get("link")
             name    = inp.get("name")
             if link_id is not None and name:
-                linked_names.add(name)
                 src = link_map.get(str(link_id))
                 if src:
                     resolved = resolve_link(src[0], src[1])
                     if resolved is not None:
+                        linked_names.add(name)
                         gb_node.set_input(name, resolved)
+                    elif str(src[0]) in muted_ids:
+                        pass  # source node is muted -- fall back to widget default
                     else:
+                        linked_names.add(name)
                         log.warning("[Subworkflow] node %s (%s) input %r unresolved", nid, ct, name)
                 else:
+                    linked_names.add(name)
                     log.warning("[Subworkflow] node %s (%s) input %r: link %s not in link_map",
                                 nid, ct, name, link_id)
 
@@ -2000,16 +3181,20 @@ def _build_expansion_ui(
         ).items():
             gb_node.set_input(wname, val)
 
-    # Collect output refs from Subworkflow Output nodes.
+    # Collect output refs from Subworkflow Output nodes (top-level or inside subgraphs).
     output_refs = []
     for out in selected_outputs_info:
-        src = dst_to_src.get(out["node_id"])
-        if src is None and out["node_id"] in fi_node_ids:
-            ref = resolve_input_boundary_value(out["node_id"])
+        out_nid = out["node_id"]
+        if out_nid in boundary_ctx["fo_resolved"]:
+            ref = boundary_ctx["fo_resolved"][out_nid]
         else:
-            if src is None:
-                log.warning("[Subworkflow] Subworkflow Output node=%s has no incoming link", out["node_id"])
-            ref = resolve_link(src[0], src[1]) if src else None
+            src = _boundary_value_src(out_nid, nodes_by_id, link_map, dst_to_src)
+            if src is None and out_nid in fi_node_ids:
+                ref = resolve_input_boundary_value(out_nid)
+            else:
+                if src is None:
+                    log.warning("[Subworkflow] Subworkflow Output node=%s has no incoming value link", out_nid)
+                ref = resolve_link(src[0], src[1]) if src else None
         output_refs.append(ref)
 
     return output_refs, graph
@@ -2024,6 +3209,10 @@ def _build_expansion_api(
     boundary_outputs_info: list[dict],
 ):
     _validate_outer_runtime_inputs(runtime_inputs_info, outer_inputs, "API")
+
+    fi_node_ids = {inp["node_id"] for inp in boundary_inputs_info}
+    fo_node_ids = {out["node_id"] for out in boundary_outputs_info}
+    func_node_ids = fi_node_ids | fo_node_ids
 
     fi_value = {
         inp["node_id"]: outer_inputs.get(f"swf_in_{i}")
@@ -2048,55 +3237,62 @@ def _build_expansion_api(
         len([nid for nid in data if not str(nid).startswith("_")]),
         sorted(k for k in outer_inputs if k.startswith("swf_in_")),
     )
-    func_node_ids = {inp["node_id"] for inp in boundary_inputs_info} | {out["node_id"] for out in boundary_outputs_info}
     fo_src = {
         out["node_id"]: data[out["node_id"]].get("inputs", {}).get("value")
         for out in boundary_outputs_info
+        if out["node_id"] in data
     }
 
     graph = GraphBuilder()
     node_refs: dict = {}
 
-    def resolve_input_boundary_value(node_id: str):
+    def resolve_input_boundary_value(node_id: str, _seen: set | None = None):
         value = fi_value.get(node_id)
         if value is not None:
             return value
         fallback = fi_fallback_value.get(node_id)
-        if isinstance(fallback, list) and len(fallback) == 2 and isinstance(fallback[0], (str, int)):
-            return resolve_link(fallback)
+        if _is_api_link(fallback):
+            return resolve_link(fallback, _seen)
         return fallback
 
-    def resolve_link(link_val):
+    def resolve_link(link_val, _seen: set | None = None):
         src_id   = str(link_val[0])
         src_slot = int(link_val[1])
-        if src_id in fi_value:
-            return resolve_input_boundary_value(src_id)
+        if _seen is None:
+            _seen = set()
+        key = (src_id, src_slot)
+        if key in _seen:
+            raise ValueError(f"Cyclic link detected in API workflow at node {src_id}:{src_slot}.")
+        _seen.add(key)
+
+        if src_id in fi_node_ids:
+            return resolve_input_boundary_value(src_id, _seen)
         if src_id in fo_src:
             src = fo_src[src_id]
-            return resolve_link(src) if isinstance(src, list) and len(src) == 2 else src
+            return resolve_link(src, _seen) if _is_api_link(src) else src
         ref = node_refs.get(src_id)
         if ref is None:
             log.warning("[Subworkflow] API node %s slot %d unresolvable", src_id, src_slot)
         return ref.out(src_slot) if ref is not None else None
 
     for nid, node in data.items():
-        if nid.startswith("_") or nid in func_node_ids:
+        if str(nid).startswith("_") or str(nid) in func_node_ids or not isinstance(node, dict):
             continue
         ct = node.get("class_type")
         if ct is None:
             continue
-        gb_node = graph.node(ct, id=nid)
+        gb_node = graph.node(ct, id=str(nid))
         _hide_expanded_node_display(gb_node)
-        node_refs[nid] = gb_node
+        node_refs[str(nid)] = gb_node
 
     for nid, node in data.items():
-        if nid.startswith("_") or nid in func_node_ids:
+        if str(nid).startswith("_") or str(nid) in func_node_ids or not isinstance(node, dict):
             continue
-        gb_node = node_refs.get(nid)
+        gb_node = node_refs.get(str(nid))
         if gb_node is None:
             continue
-        for inp_name, inp_val in node.get("inputs", {}).items():
-            if isinstance(inp_val, list) and len(inp_val) == 2 and isinstance(inp_val[0], (str, int)):
+        for inp_name, inp_val in (node.get("inputs") or {}).items():
+            if _is_api_link(inp_val):
                 resolved = resolve_link(inp_val)
                 if resolved is not None:
                     gb_node.set_input(inp_name, resolved)
@@ -2107,12 +3303,13 @@ def _build_expansion_api(
 
     output_refs = []
     for out in selected_outputs_info:
-        inp_dict = data[out["node_id"]].get("inputs", {})
+        out_nid = out["node_id"]
+        inp_dict = (data.get(out_nid) or {}).get("inputs") or {}
         val = inp_dict.get("value")
-        if isinstance(val, list) and len(val) == 2 and isinstance(val[0], (str, int)):
+        if _is_api_link(val):
             output_refs.append(resolve_link(val))
-        elif out["node_id"] in {inp["node_id"] for inp in boundary_inputs_info}:
-            output_refs.append(resolve_input_boundary_value(out["node_id"]))
+        elif out_nid in fi_node_ids:
+            output_refs.append(resolve_input_boundary_value(out_nid))
         else:
             output_refs.append(val)
 

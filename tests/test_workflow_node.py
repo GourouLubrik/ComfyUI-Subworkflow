@@ -41,6 +41,9 @@ def _load_workflow_node_module():
         "apply_control_after_generate",
         "validate_workflow_nodes_installed",
         "get_workflow_interface",
+        "get_workflow_file_fingerprint",
+        "get_workflow_data_fingerprint",
+        "workflow_has_active_control_after_generate",
     ):
         setattr(workflow_utils, name, lambda *args, **kwargs: None)
     sys.modules[workflow_utils.__name__] = workflow_utils

@@ -142,6 +142,7 @@ function slotSummary(slots) {
         name: slot?.name,
         label: slot?.label,
         type: slot?.type,
+        shape: slot?.shape,
         links: slot?.links,
         link: slot?.link,
     }));
@@ -327,6 +328,10 @@ function updateInputSlots(node, inputs) {
     debugLog("updateInputSlots: after", slotSummary(node.inputs));
 }
 
+function swfOutputShape(info) {
+    return info?.is_output_list ? (LiteGraph.GRID_SHAPE ?? 6) : undefined;
+}
+
 function updateOutputSlots(node, outputs) {
     const needCount = outputs.length;
     debugLog("updateOutputSlots: before", slotSummary(node.outputs));
@@ -347,13 +352,22 @@ function updateOutputSlots(node, outputs) {
             debugLog(`updateOutputSlots: updating ${out.name}`, outputs[n]);
             out.label = outputs[n].slot_name;
             out.type = swfSlotType(outputs[n]);
+            const shape = swfOutputShape(outputs[n]);
+            if (shape != null) {
+                out.shape = shape;
+            } else {
+                delete out.shape;
+            }
             n++;
         }
     }
 
     for (let i = n; i < needCount; i++) {
         debugLog(`updateOutputSlots: adding out_${i}`, outputs[i]);
-        node.addOutput(`out_${i}`, swfSlotType(outputs[i]), { label: outputs[i].slot_name });
+        const extra = { label: outputs[i].slot_name };
+        const shape = swfOutputShape(outputs[i]);
+        if (shape != null) extra.shape = shape;
+        node.addOutput(`out_${i}`, swfSlotType(outputs[i]), extra);
     }
 
     debugLog(`updateOutputSlots: ${needCount} slot(s), after`, slotSummary(node.outputs));
@@ -368,25 +382,129 @@ function updateModifierSourceOutputs(node, modifiers) {
 }
 
 const _OW_MARGIN = 15;
-const _OW_VAL_W = 80;  // value area width
+const _OW_VAL_W = 80;  // base value area width for numeric/boolean widgets
 // Toggle track width = H * _OW_TOG_RATIO (matches ComfyUI boolean widget style)
 const _OW_TOG_RATIO = 1.5;
+const OVERRIDABLE_TYPES = new Set(["INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"]);
+
+function isOverridableInput(inp) {
+    return OVERRIDABLE_TYPES.has(inp?.type);
+}
+
+function defaultOverrideValue(inp) {
+    const t = inp?.type;
+    if (inp?.default != null) {
+        if (t === "INT") {
+            const n = Number(inp.default);
+            return Number.isFinite(n) ? Math.round(n) : 0;
+        }
+        if (t === "FLOAT") {
+            const n = Number(inp.default);
+            return Number.isFinite(n) ? n : 0.0;
+        }
+        if (t === "BOOLEAN") return Boolean(inp.default);
+        if (t === "STRING") return String(inp.default);
+        return inp.default;
+    }
+    if (t === "INT") return 0;
+    if (t === "FLOAT") return 0.0;
+    if (t === "BOOLEAN") return false;
+    if (t === "COMBO") return (Array.isArray(inp?.options) && inp.options.length > 0) ? inp.options[0] : "";
+    return "";
+}
+
+function _valueAreaWidth(inpType, width, H) {
+    if (inpType === "STRING" || inpType === "COMBO") {
+        const togW = H * _OW_TOG_RATIO;
+        const maxAvailable = Math.max(64, width - 2 * _OW_MARGIN - togW - 56);
+        return Math.min(Math.max(Math.floor(width * 0.48), 96), maxAvailable);
+    }
+    return _OW_VAL_W;
+}
+
+function _openMultilineStringDialog(title, currentValue, onApply) {
+    const dialog = new ComfyDialog();
+    const textarea = $el("textarea", {
+        value: String(currentValue ?? ""),
+        rows: 8,
+        style: {
+            width: "100%",
+            minWidth: "420px",
+            minHeight: "160px",
+            boxSizing: "border-box",
+            resize: "vertical",
+            fontFamily: "monospace",
+            fontSize: "13px",
+            padding: "8px",
+            backgroundColor: "var(--comfy-input-bg, #222)",
+            color: "var(--input-text, #eee)",
+            border: "1px solid var(--border-color, #444)",
+            borderRadius: "4px",
+        },
+    });
+    const commit = () => {
+        const nextVal = textarea.value;
+        dialog.close();
+        onApply(nextVal);
+    };
+    textarea.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+            ev.preventDefault();
+            commit();
+        }
+    });
+    const content = $el("div", {
+        style: {
+            display: "flex",
+            flexDirection: "column",
+            gap: "10px",
+            padding: "6px 2px",
+        },
+    }, [
+        $el("div", {
+            textContent: String(title || "Edit string"),
+            style: { fontWeight: "bold", fontSize: "14px" },
+        }),
+        textarea,
+        $el("div", {
+            style: { display: "flex", justifyContent: "flex-end", gap: "8px" },
+        }, [
+            $el("button", {
+                type: "button",
+                textContent: "Cancel",
+                onclick: () => dialog.close(),
+            }),
+            $el("button", {
+                type: "button",
+                textContent: "Apply",
+                onclick: commit,
+            }),
+        ]),
+    ]);
+    dialog.show(content);
+    setTimeout(() => textarea.focus(), 0);
+}
 
 /**
- * Build a single custom widget that shows a toggle checkbox and a number input
- * in one row.  The widget's .value is { use: bool, val: number } so both pieces
- * are serialised together as one entry in widgets_values.
+ * Build a single custom widget that shows an override toggle and an inline
+ * editor for INT, FLOAT, STRING, BOOLEAN, or COMBO inputs.
+ * The widget's .value is { use: bool, val: any } so both pieces are serialised
+ * together as one entry in widgets_values.
  */
-function _makeOverrideWidget(node, slotIndex, inp, useVal, numVal) {
-    const isInt = inp.type === "INT";
+function _makeOverrideWidget(node, slotIndex, inp, useVal, initVal) {
+    const inpType = inp.type;
+    const isInt = inpType === "INT";
+    const isFloat = inpType === "FLOAT";
+    const isBool = inpType === "BOOLEAN";
+    const isCombo = inpType === "COMBO";
+    const isString = inpType === "STRING";
     const M = _OW_MARGIN;
     const TOG = _OW_TOG_RATIO;
-    const VAL_W = _OW_VAL_W;
 
     const widget = {
         name: `swf_override_${slotIndex}`,
         type: "swf_override",
-        value: { use: Boolean(useVal), val: numVal },
+        value: { use: Boolean(useVal), val: initVal },
         options: {},
 
         computeSize(width) {
@@ -397,8 +515,9 @@ function _makeOverrideWidget(node, slotIndex, inp, useVal, numVal) {
             const slot = node.inputs?.find(s => s.name === `swf_in_${slotIndex}`);
             const linked = slot?.link != null;
             const useOverride = !linked && Boolean(this.value?.use);
-            const val = this.value?.val ?? 0;
+            const val = this.value?.val;
             const togW = H * TOG;  // total toggle slot width
+            const valW = _valueAreaWidth(inpType, width, H);
 
             ctx.save();
 
@@ -444,25 +563,48 @@ function _makeOverrideWidget(node, slotIndex, inp, useVal, numVal) {
                 ctx.fill();
 
                 // Label (slot name, capped so it doesn't overflow into value area)
-                const valAreaX = width - M - VAL_W - 4;
+                const valAreaX = width - M - valW - 4;
                 const labelX = M + 6 + togW + 5;
                 ctx.fillStyle = LiteGraph.WIDGET_SECONDARY_TEXT_COLOR;
                 ctx.textAlign = "left";
-                ctx.fillText(inp.slot_name, labelX, y + H * 0.5, valAreaX - labelX - 4);
+                ctx.fillText(inp.slot_name, labelX, y + H * 0.5, Math.max(20, valAreaX - labelX - 4));
 
                 // Value area
                 if (useOverride) {
                     ctx.fillStyle = LiteGraph.WIDGET_BGCOLOR;
                     ctx.beginPath();
-                    ctx.roundRect(valAreaX, y + 2, VAL_W, H - 4, [H * 0.5 - 2]);
+                    ctx.roundRect(valAreaX, y + 2, valW, H - 4, [H * 0.5 - 2]);
                     ctx.fill();
 
-                    const displayStr = isInt
-                        ? String(Math.round(val))
-                        : String(parseFloat(val.toPrecision(4)));
-                    ctx.fillStyle = LiteGraph.WIDGET_TEXT_COLOR;
+                    let displayStr = "";
+                    let textColor = LiteGraph.WIDGET_TEXT_COLOR;
+                    if (isInt) {
+                        const n = Number(val ?? 0);
+                        displayStr = String(Number.isFinite(n) ? Math.round(n) : 0);
+                    } else if (isFloat) {
+                        const n = Number(val ?? 0);
+                        displayStr = String(Number.isFinite(n) ? parseFloat(n.toPrecision(4)) : 0);
+                    } else if (isBool) {
+                        const b = Boolean(val);
+                        displayStr = b ? "true" : "false";
+                        textColor = b ? "#8D8" : LiteGraph.WIDGET_SECONDARY_TEXT_COLOR;
+                    } else if (isCombo) {
+                        const s = String(val ?? "");
+                        displayStr = s ? `${s} ▾` : "(select) ▾";
+                    } else if (isString) {
+                        const raw = String(val ?? "");
+                        if (!raw) {
+                            displayStr = "(empty)";
+                            textColor = LiteGraph.WIDGET_SECONDARY_TEXT_COLOR;
+                        } else {
+                            const compact = raw.replace(/\r?\n/g, " ↵ ");
+                            displayStr = compact.length > 36 ? `${compact.slice(0, 35)}…` : compact;
+                        }
+                    }
+
+                    ctx.fillStyle = textColor;
                     ctx.textAlign = "right";
-                    ctx.fillText(displayStr, valAreaX + VAL_W - 6, y + H * 0.5, VAL_W - 10);
+                    ctx.fillText(displayStr, valAreaX + valW - 6, y + H * 0.5, valW - 10);
                 } else {
                     ctx.fillStyle = LiteGraph.WIDGET_SECONDARY_TEXT_COLOR;
                     ctx.textAlign = "right";
@@ -481,24 +623,65 @@ function _makeOverrideWidget(node, slotIndex, inp, useVal, numVal) {
             const H = LiteGraph.NODE_WIDGET_HEIGHT ?? 20;
             const togX = M + 6;
             const togEnd = togX + H * TOG + 4;
-            const valAreaX = node.size[0] - M - VAL_W - 4;
+            const valW = _valueAreaWidth(inpType, node.size[0], H);
+            const valAreaX = node.size[0] - M - valW - 4;
+
+            const notifyChange = () => {
+                app.graph.setDirtyCanvas(true, false);
+                if (node.onWidgetChanged) node.onWidgetChanged(this.name, this.value, null, this);
+            };
 
             if (event.type === "mousedown" || event.type === "pointerdown") {
                 if (x >= togX && x < togEnd) {
-                    // Toggle
+                    // Toggle override on/off
                     this.value = { ...this.value, use: !this.value.use };
-                    app.graph.setDirtyCanvas(true, false);
-                    if (node.onWidgetChanged) node.onWidgetChanged(this.name, this.value, null, this);
+                    notifyChange();
                     return true;
                 }
                 if (x >= valAreaX && this.value?.use) {
+                    if (isBool) {
+                        this.value = { ...this.value, val: !Boolean(this.value?.val) };
+                        notifyChange();
+                        return true;
+                    }
+                    if (isCombo && Array.isArray(inp.options) && inp.options.length > 0) {
+                        const optionLabels = inp.options.map(opt => String(opt));
+                        new LiteGraph.ContextMenu(optionLabels, {
+                            event,
+                            callback: (selectedLabel) => {
+                                const idx = optionLabels.indexOf(selectedLabel);
+                                const chosen = idx >= 0 ? inp.options[idx] : selectedLabel;
+                                this.value = { ...this.value, val: chosen };
+                                notifyChange();
+                            },
+                        });
+                        return true;
+                    }
+                    if (isString && (inp.multiline || String(this.value?.val ?? "").includes("\n"))) {
+                        _openMultilineStringDialog(inp.slot_name, this.value?.val ?? "", (v) => {
+                            this.value = { ...this.value, val: v };
+                            notifyChange();
+                        });
+                        return true;
+                    }
+                    if (isString || isCombo) {
+                        app.canvas.prompt(inp.slot_name, String(this.value?.val ?? ""), (v) => {
+                            if (v !== null && v !== undefined) {
+                                this.value = { ...this.value, val: String(v) };
+                                notifyChange();
+                            }
+                        }, event);
+                        return true;
+                    }
+                    // INT / FLOAT numeric prompt
                     app.canvas.prompt(inp.slot_name, this.value?.val ?? 0, (v) => {
                         let num = parseFloat(v);
                         if (!isNaN(num)) {
+                            if (typeof inp.min === "number") num = Math.max(inp.min, num);
+                            if (typeof inp.max === "number") num = Math.min(inp.max, num);
                             if (isInt) num = Math.round(num);
                             this.value = { ...this.value, val: num };
-                            app.graph.setDirtyCanvas(true, false);
-                            if (node.onWidgetChanged) node.onWidgetChanged(this.name, this.value, null, this);
+                            notifyChange();
                         }
                     }, event);
                     return true;
@@ -514,15 +697,15 @@ function _makeOverrideWidget(node, slotIndex, inp, useVal, numVal) {
 }
 
 /**
- * Synchronise override widgets for all INT/FLOAT input slots.
+ * Synchronise override widgets for all overridable input slots
+ * (INT, FLOAT, STRING, BOOLEAN, COMBO).
  *
- * Removes stale swf_override_* widgets, then for each primitive-typed slot adds one
- * combined custom widget (swf_override_i) and links the swf_in_i input slot to it so
- * the connection dot appears inline at the widget row instead of in a separate inputs
- * section above the widgets.
+ * Removes stale swf_override_* widgets, clears stale slot.widget references on
+ * non-overridable slots, then adds one combined custom widget (swf_override_i)
+ * per overridable slot so its connection dot appears inline at the widget row.
  *
- * pendingOverrideValues: flat array of saved widget VALUES — one entry per primitive
- * slot, each being the serialised { use, val } object.  Pass null when no saved state.
+ * pendingOverrideValues: Map<slotIndex, {use, val}> (preferred), flat array of
+ * saved override objects, or null when no saved state is present.
  */
 function _syncOverrideWidgets(node, inputs, config, pendingOverrideValues) {
     if (config?.kind !== "main") return;
@@ -536,23 +719,34 @@ function _syncOverrideWidgets(node, inputs, config, pendingOverrideValues) {
         }
     }
 
+    const isMap = pendingOverrideValues instanceof Map;
     let pendingOffset = 0;
 
     inputs.forEach((inp, i) => {
-        if (inp.type !== "INT" && inp.type !== "FLOAT") return;
+        const slot = node.inputs?.find(s => s.name === `swf_in_${i}`);
+        if (!isOverridableInput(inp)) {
+            if (slot?.widget?.name?.startsWith("swf_override_")) {
+                delete slot.widget;
+            }
+            return;
+        }
 
-        const defaultVal = (inp.default != null) ? inp.default : (inp.type === "INT" ? 0 : 0.0);
-        const savedOverride = pendingOverrideValues?.[pendingOffset];
-        pendingOffset += 1;
+        const defaultVal = defaultOverrideValue(inp);
+        let savedOverride = null;
+        if (isMap) {
+            savedOverride = pendingOverrideValues.get(i) ?? null;
+        } else if (Array.isArray(pendingOverrideValues)) {
+            savedOverride = pendingOverrideValues[pendingOffset] ?? null;
+            pendingOffset += 1;
+        }
 
         const useVal = savedOverride?.use ?? false;
-        const numVal = savedOverride?.val ?? defaultVal;
+        const initVal = (savedOverride && savedOverride.val !== undefined) ? savedOverride.val : defaultVal;
 
-        const widget = _makeOverrideWidget(node, i, inp, useVal, numVal);
+        const widget = _makeOverrideWidget(node, i, inp, useVal, initVal);
 
         // Link the input slot to this widget: LiteGraph then draws the connection dot
         // at the widget's y-position rather than as a separate slot in the inputs list.
-        const slot = node.inputs?.find(s => s.name === `swf_in_${i}`);
         if (slot) slot.widget = { name: widget.name };
     });
 }
@@ -699,23 +893,46 @@ app.registerExtension({
             const savedSize = cloneSize(serializedNode.size);
             debugLog(`onConfigure: serialized node has ${savedInputCount} dynamic input(s)`);
 
-            // Stash override widget values that follow the static widgets in widgets_values.
-            // These are restored after the async workflow-info fetch completes.
+            // Stash override widget values that follow the static widgets in widgets_values,
+            // indexed by slot number so upgrading workflows saved before STRING/BOOLEAN/COMBO
+            // inline overrides existed never shifts existing INT/FLOAT override values.
             const staticCount = config.staticWidgetCount ?? 0;
-            const pendingOverrideValues = (serializedNode.widgets_values || []).slice(staticCount);
-            debugLog(`onConfigure: stashed ${pendingOverrideValues.length} pending override value(s)`, {
+            const rawPendingOverrides = (serializedNode.widgets_values || []).slice(staticCount);
+            const pendingOverrideValues = new Map();
+
+            const serializedSwfInputs = (serializedNode.inputs || [])
+                .filter(sinp => sinp.name?.startsWith("swf_in_"));
+            const existingWidgetInputs = serializedSwfInputs
+                .filter(sinp => sinp.widget?.name?.startsWith("swf_override_"));
+
+            if (existingWidgetInputs.length > 0) {
+                existingWidgetInputs.forEach((sinp, idx) => {
+                    const slotIdx = parseInt(sinp.name.slice(7)); // "swf_in_".length === 7
+                    if (idx < rawPendingOverrides.length) {
+                        pendingOverrideValues.set(slotIdx, rawPendingOverrides[idx]);
+                    }
+                });
+            } else if (rawPendingOverrides.length > 0) {
+                // Legacy fallback: map sequentially to INT/FLOAT inputs
+                let legacyIdx = 0;
+                for (const sinp of serializedSwfInputs) {
+                    if (sinp.type !== "INT" && sinp.type !== "FLOAT") continue;
+                    if (legacyIdx < rawPendingOverrides.length) {
+                        const slotIdx = parseInt(sinp.name.slice(7));
+                        pendingOverrideValues.set(slotIdx, rawPendingOverrides[legacyIdx++]);
+                    }
+                }
+            }
+            debugLog(`onConfigure: stashed ${pendingOverrideValues.size} pending override value(s)`, {
                 staticCount,
-                pendingOverrideValues,
+                rawPendingOverrides,
             });
 
-            // Prepare INT/FLOAT slots so origOnConfigure sees both the link AND slot.widget
-            // together in the serialized data.  ComfyUI handles that combination correctly
-            // (same as a freshly-saved new workflow).  Without this patch, old workflows
-            // (saved before override widgets existed) arrive with no slot.widget; when we
-            // set it later via _syncOverrideWidgets ComfyUI treats it as a "convert widget
-            // to input" operation and silently drops the existing link.
+            // Prepare overridable slots so origOnConfigure sees both the link AND slot.widget
+            // together in the serialized data. Without this patch, old workflows arrive with
+            // no slot.widget on newly overridable inputs; setting slot.widget later would cause
+            // ComfyUI to drop existing links.
             if (config?.kind === "main") {
-                // Remove any stale stubs first.
                 if (this.widgets) {
                     for (let i = this.widgets.length - 1; i >= 0; i--) {
                         if (this.widgets[i].name?.startsWith("swf_override_")) {
@@ -723,26 +940,26 @@ app.registerExtension({
                         }
                     }
                 }
-                let primIdx = 0;
-                for (const sinp of (serializedNode.inputs || [])) {
-                    if (!sinp.name?.startsWith("swf_in_")) continue;
-                    if (sinp.type !== "INT" && sinp.type !== "FLOAT") continue;
-                    const slotIdx = parseInt(sinp.name.slice(7)); // "swf_in_".length === 7
-                    const saved = pendingOverrideValues[primIdx++];
-                    // Create the stub widget so the name exists when origOnConfigure validates it.
-                    _makeOverrideWidget(this, slotIdx,
-                        { type: sinp.type, slot_name: sinp.label || sinp.name, default: null },
-                        saved?.use ?? false,
-                        saved?.val ?? 0,
-                    );
-                    // Patch the serialized input so origOnConfigure sees slot.widget in the JSON.
-                    // New workflows already have this; for old ones we add it here so the
-                    // link+widget pair is restored atomically rather than link-first then widget.
+                let stubCount = 0;
+                const alignedWidgetValues = (serializedNode.widgets_values || []).slice(0, staticCount);
+                for (const sinp of serializedSwfInputs) {
+                    if (!OVERRIDABLE_TYPES.has(sinp.type)) continue;
+                    const slotIdx = parseInt(sinp.name.slice(7));
+                    const saved = pendingOverrideValues.get(slotIdx);
+                    const stubInp = { type: sinp.type, slot_name: sinp.label || sinp.name, default: null };
+                    const initVal = (saved && saved.val !== undefined) ? saved.val : defaultOverrideValue(stubInp);
+                    const useVal = saved?.use ?? false;
+                    _makeOverrideWidget(this, slotIdx, stubInp, useVal, initVal);
+                    alignedWidgetValues.push({ use: Boolean(useVal), val: initVal });
                     if (!sinp.widget) {
                         sinp.widget = { name: `swf_override_${slotIdx}` };
                     }
+                    stubCount += 1;
                 }
-                debugLog(`onConfigure: prepared ${primIdx} override stub(s) before origOnConfigure`);
+                if (Array.isArray(serializedNode.widgets_values) && stubCount > 0) {
+                    serializedNode.widgets_values = alignedWidgetValues;
+                }
+                debugLog(`onConfigure: prepared ${stubCount} override stub(s) before origOnConfigure`);
             }
 
             if (origOnConfigure) origOnConfigure.call(this, serializedNode);

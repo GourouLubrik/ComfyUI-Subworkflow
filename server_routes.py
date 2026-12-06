@@ -24,32 +24,51 @@ def _query_bool(value: str | None, default: bool = True) -> bool:
     return str(value).strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _request_user_id(prompt_server, request: web.Request) -> str | None:
+    user_manager = getattr(prompt_server, "user_manager", None)
+    if user_manager is None:
+        return None
+    getter = getattr(user_manager, "get_request_user_id", None)
+    if not callable(getter):
+        return None
+    try:
+        user_id = getter(request)
+        if isinstance(user_id, str) and user_id.strip():
+            return user_id.strip()
+    except Exception as e:
+        log.debug("[Subworkflow] could not determine request user_id: %s", e)
+    return None
+
+
 def setup_routes():
     try:
         from server import PromptServer
     except ImportError:
         log.warning("[Subworkflow] route setup skipped: PromptServer import failed")
         return
-    routes = PromptServer.instance.routes
+    prompt_server = PromptServer.instance
+    routes = prompt_server.routes
     log.debug("[Subworkflow] route setup registering /subworkflow/info and /subworkflow/list")
 
     async def get_workflow_info(request: web.Request):
         """
         Returns the Subworkflow Input / Subworkflow Output slot info for a workflow.
-        Response: {"inputs": [...], "outputs": [...], "error": null | str}
+        Response: {"inputs": [...], "outputs": [...], "modifiers": [...], "error": null | str}
         """
         source = request.rel_url.query.get("source", "file")
         workflow_name = request.rel_url.query.get("workflow", "")
         url = request.rel_url.query.get("url", "")
         verify_ssl = _query_bool(request.rel_url.query.get("verify_ssl"), True)
+        user_id = _request_user_id(prompt_server, request)
         source_value = url if source == "url" else workflow_name
         log.debug(
-            "[Subworkflow] route info requested path=%r query=%s source=%r value=%r verify_ssl=%s",
+            "[Subworkflow] route info requested path=%r query=%s source=%r value=%r verify_ssl=%s user_id=%r",
             str(request.rel_url),
             dict(request.rel_url.query),
             source,
             source_value,
             verify_ssl,
+            user_id,
         )
         if source == "url":
             if not url:
@@ -61,7 +80,7 @@ def setup_routes():
             if not workflow_name:
                 log.warning("[Subworkflow] route info request missing workflow name")
                 return web.json_response({"inputs": [], "outputs": [], "modifiers": [], "error": "No workflow specified"})
-            log.debug("[Subworkflow] route selected file loader for %r", workflow_name)
+            log.debug("[Subworkflow] route selected file loader for %r (user_id=%r)", workflow_name, user_id)
             loader = load_workflow_file
         else:
             log.warning("[Subworkflow] route unsupported source=%r", source)
@@ -76,8 +95,8 @@ def setup_routes():
                 )
                 data = await asyncio.to_thread(loader, source_value, verify_ssl)
             else:
-                log.debug("[Subworkflow] route loading file workflow synchronously for %r", source_value)
-                data = loader(source_value)
+                log.debug("[Subworkflow] route dispatching file load to worker thread for %r", source_value)
+                data = await asyncio.to_thread(loader, source_value, user_id)
             log.debug(
                 "[Subworkflow] route loader returned source=%r value=%r type=%s keys=%s",
                 source,
@@ -99,7 +118,7 @@ def setup_routes():
             return web.json_response({"inputs": [], "outputs": [], "modifiers": [], "error": str(e)})
 
         try:
-            interface = get_workflow_interface(data)
+            interface = await asyncio.to_thread(get_workflow_interface, data)
         except Exception as e:
             log.exception("[Subworkflow] route failed to discover I/O for workflow %r", source_value)
             return web.json_response({
@@ -128,8 +147,9 @@ def setup_routes():
 
     async def list_workflows(request: web.Request):
         """Returns the available workflow file names."""
-        workflows = list_workflow_files()
-        log.debug("[Subworkflow] route list requested, returning %d workflow option(s)", len(workflows))
+        user_id = _request_user_id(prompt_server, request)
+        workflows = await asyncio.to_thread(list_workflow_files, user_id)
+        log.debug("[Subworkflow] route list requested (user_id=%r), returning %d workflow option(s)", user_id, len(workflows))
         return web.json_response(workflows)
 
     routes.get("/subworkflow/list")(list_workflows)

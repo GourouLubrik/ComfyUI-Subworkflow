@@ -6,8 +6,11 @@
 >
 > Key fork additions over upstream `v1.3.0`:
 > - Full ComfyUI V3 node API widget resolution inside inner UI workflows (`COMFY_DYNAMICCOMBO_V3`, `COMFY_AUTOGROW_V3`, widget-backed `MultiType`, `widgets_values_named`, `GET_SCHEMA()` fallback, and nested/combo `control_after_generate`) — fixing nodes such as `TextGenerate`.
-> - Proper ComfyUI list output propagation (`OUTPUT_IS_LIST` / `is_output_list=True`) across `Subworkflow` boundaries via an internal `SWF_SubworkflowOutputCollector` node.
-> - Type-first socket matching for bypassed (`mode=4`) inner nodes and early outer `STRING` runtime type validation.
+> - Proper ComfyUI list output propagation (`OUTPUT_IS_LIST` / `is_output_list=True`) across `Subworkflow` boundaries via an internal `SWF_SubworkflowOutputCollector` node, plus per-slot `is_output_list` UI grid-socket indicators.
+> - Inline outer override widgets for `INT`, `FLOAT`, `STRING` (including multiline dialog), `BOOLEAN`, and `COMBO` inputs with schema-inferred options, defaults, and numeric bounds.
+> - Deterministic slot ordering via optional `order` widgets on `Subworkflow Input`, `Subworkflow Output`, and `Subworkflow Modifier`.
+> - Boundary nodes (`Subworkflow Input` / `Output` / `Modifier`) supported inside native ComfyUI subgraphs (including nested subgraphs).
+> - Graph correctness & hardening: muted node (`mode=2`) skipping, type-first bypass (`mode=4`) matching, chained bypasses, explicit `value` socket binding, dead-branch pruning (preserving inner `OUTPUT_NODE`s), recursion/cycle detection, API concrete type inference, multi-user workflows directory + path-traversal blocking, non-blocking async HTTP routes, and SHA-256 content-hash execution caching.
 
 ComfyUI-Subworkflow adds reusable workflow boundaries to ComfyUI. It lets one workflow expose named inputs and outputs, then lets another workflow execute it through a single `Subworkflow` node.
 
@@ -132,7 +135,7 @@ The modifier node takes an input value, passes it through to its output, and als
 
 ## User Value Entry ![New](https://img.shields.io/badge/NEW-green)
 
-For `Subworkflow Input` nodes with primitive number types, users can now set the value directly in the `Subworkflow` node without a link to separate node. 
+For `Subworkflow Input` nodes with `INT`, `FLOAT`, `STRING` (including multiline text dialog), `BOOLEAN`, or `COMBO` types, users can now set the value directly on the `Subworkflow` node without linking a separate node. 
 This allows for more compact workflows when you simply want to set a number for the inner workflow.
 When an node is linked to the input of such a node, the linked node value will take precedence over the set value.
 The value input can also be disabled; the linked input of the inner input will use as fallback value. 
@@ -193,11 +196,12 @@ ComfyUI workflow JSON appears in a few different shapes depending on how it was 
 - [ ] The `Subworkflow` node progress can exceed 100%, sometimes reaching about 200%. Check with the upscale workflow example.
 - [ ] Used paths with macro elements are not formatted currectly when used in inner workflow? (use Video Combine node with %date:yyyy-MM-dd%/WAN/Video)
 - [ ] Green progress borders appear on more than one node when executing a inner workflow as part of a larger workflow. These borders should be limited to the currently executing node(s) outer workflow.
-- [ ] The order if inputs/outputs on the `Subworkflow` node is undetermined (probably based on the order of nodes in the inner workflow JSON). Consider adding an option to control this order.
-- [ ] When a node `Subworkflow Input` is used inside a subgraph, it will not be detected as a boundary node and will not be exposed on the `Subworkflow` node.
+- [x] ~~The order of inputs/outputs on the `Subworkflow` node is undetermined.~~ Resolved in `v1.3.0+fork.2` with an optional `order` widget on boundary nodes (ascending; ties fall back to node ID).
+- [x] ~~When a node `Subworkflow Input` is used inside a subgraph, it will not be detected as a boundary node.~~ Resolved in `v1.3.0+fork.2`: boundary nodes inside native and nested subgraphs are now discovered and expanded.
 
 ### Version History
 
+- v1.3.0+fork.2 (GourouLubrik fork, fully vibe coded by Google Gemini 4.0 Neon) - Fixed muted (`mode=2`) nodes, explicit `value` socket binding, nested subgraphs, chained bypasses, recursion/cycle detection, dead-branch pruning (preserving `OUTPUT_NODE`s), core primitive defaults, and API concrete type inference; added multi-user workflow path resolution with path-traversal protection, non-blocking async file routes, and SHA-256 content-hash execution caching; added deterministic `order` slot sorting, boundary nodes inside native/nested subgraphs, per-slot `is_output_list` UI grid-socket indicators, and inline outer override widgets for `INT`, `FLOAT`, `STRING` (multiline dialog), `BOOLEAN`, and `COMBO`.
 - v1.3.0+fork.1 (GourouLubrik fork, fully vibe coded by Google Gemini 4.0 Neon) - Added full ComfyUI V3 API widget resolution for inner UI workflows (`COMFY_DYNAMICCOMBO_V3` / `TextGenerate`, `COMFY_AUTOGROW_V3`, widget-backed `MultiType`, `widgets_values_named`, `GET_SCHEMA()`, and nested/combo `control_after_generate`); added ComfyUI list output support via internal `SWF_SubworkflowOutputCollector` and `_UnboundedTrueSeq` (`_OUTPUT_IS_LIST`); fixed bypassed (`mode=4`) node rewiring to match socket types first; added early outer `STRING` runtime type validation.
 - v1.3.0 - `Subworkflow Modifier Source` now selects a loaded file- or URL-backed `Subworkflow` through a native dropdown, shares its parsed workflow data per execution, and prunes unrelated sampler/output branches to prevent duplicate renders. The URL-specific source remains as deprecated compatibility support.
 - v1.2.3 - (re)loading an inner workflow with links updates no longer disconnects all input links; they are now preserved when possible.
